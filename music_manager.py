@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MusicManager v1.2 — Win11 本地音乐库审计与安全清理工具
+"""MusicManager v1.3 — Win11 本地音乐库审计与安全清理工具
 用法:
   GUI      : python music_manager.py
   P0 审计  : python music_manager.py --audit D:\\Music
@@ -20,7 +20,7 @@ from collections import Counter
 from datetime import datetime
 
 import mutagen
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QRectF
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import (
     QAction,
     QFont,
@@ -29,7 +29,6 @@ from PySide6.QtGui import (
     QPen,
     QBrush,
     QPixmap,
-    QIcon,
     QKeySequence,
     QShortcut,
 )
@@ -48,17 +47,16 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QFileDialog,
     QDialog,
-    QDialogButtonBox,
     QTableWidget,
     QTableWidgetItem,
     QAbstractItemView,
     QMessageBox,
     QProgressBar,
     QStatusBar,
-    QToolBar,
     QComboBox,
     QMenu,
     QFrame,
+    QSizePolicy,
 )
 
 # ───────────────────────── 路径与全局常量 ─────────────────────────
@@ -67,7 +65,6 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 便携模式检测：程序目录存在 portable.flag 时将数据存于同级，否则存于 %LOCALAPPDATA%\MusicManager
 if os.path.exists(os.path.join(APP_DIR, "portable.flag")):
     DATA_DIR = APP_DIR
 else:
@@ -112,7 +109,6 @@ ROLE_IS_GROUP = Qt.ItemDataRole.UserRole + 2
 
 # ───────────────────────── 自绘高对比复选框图标 ─────────────────────────
 def make_checkbox_icons(out_dir: str) -> dict[str, str]:
-    """运行时通过 QPainter 生成高对比复选框 PNG 供 QSS 引用，零外部资源依赖"""
     icon_dir = os.path.join(out_dir, "ui_assets")
     os.makedirs(icon_dir, exist_ok=True)
     paths = {}
@@ -122,7 +118,7 @@ def make_checkbox_icons(out_dir: str) -> dict[str, str]:
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(1.5, 1.5, 15.0, 15.0)
+        rect = pm.rect().adjusted(2, 2, -2, -2).toRectF()
         if state == "unchecked":
             p.setPen(QPen(QColor("#80868B"), 1.6))
             p.setBrush(QBrush(QColor("#FFFFFF")))
@@ -198,7 +194,6 @@ def norm(s: str) -> str:
     if not s:
         return ""
     s = unicodedata.normalize("NFKC", s).lower()
-    # 循环剥离嵌套括号噪声
     prev = None
     while prev != s:
         prev = s
@@ -261,7 +256,6 @@ def rank(f: dict) -> tuple[int, int, int]:
 
 
 def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
-    """全库重算状态；返回统计 dict"""
     conn.execute(
         "UPDATE files SET status='keep', match_reason='' WHERE status!='trashed'"
     )
@@ -279,7 +273,6 @@ def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
         if cur is None or PRI[status] > PRI[cur[0]]:
             marked[f["id"]] = (status, reason)
 
-    # 1. 下载残留检测
     for f in files:
         rs = []
         if f["size"] == 0:
@@ -291,7 +284,6 @@ def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
         if rs:
             mark(f, "residue", "下载残留：" + "；".join(rs))
 
-    # 2. 可编辑规则引擎
     rules = conn.execute("SELECT name,pattern FROM rules WHERE enabled=1").fetchall()
     for f in files:
         text = f["basename"] + " \x01 " + (f["title"] or "")
@@ -303,7 +295,6 @@ def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
             except re.error:
                 pass
 
-    # 3. 策略A：同目录同主干存在健康无损 (.flac) → 标记有损文件为自动安全
     groupsA = {}
     for f in files:
         groupsA.setdefault((f["dir"], f["stem"]), []).append(f)
@@ -319,7 +310,6 @@ def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
                 if g["ext"] in LOSSY_EXTS:
                     mark(g, "auto_delete", "策略A：同目录存在同名有效 FLAC 无损版本")
 
-    # 4. 策略B：标签归一化比对
     groupsB = {}
     for f in files:
         k = (norm(f["artist"]), norm(f["title"]))
@@ -337,11 +327,10 @@ def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
                 f"策略B：与《{top['basename']}》同歌手同曲名，音质较低",
             )
 
-    # 5. 策略C：声学指纹（可选）
     fp_note = ""
     if deep_fp:
         if not shutil.which("fpcalc"):
-            fp_note = "（策略C未启用：未在系统路径或程序目录找到 fpcalc.exe）"
+            fp_note = "（策略C未启用：未找到 fpcalc.exe）"
         else:
             bydur = {}
             for f in files:
@@ -411,19 +400,16 @@ def report_text(s: dict) -> str:
 总占用空间   {fmt_bytes(s["total_size"])}
 格式分布     {fmt or "无"}
 {"─" * 48}
-[自动安全]   {s["auto"]} 个  → 建议直接清理，预计释放 {fmt_bytes(s["auto_save"])}
-[规则推荐]   {s["rule"]} 个  → 命中 Live / DJ / Remix / 翻唱等特征，待确认
+[自动安全]   {s["auto"]} 个  → 可一键自动清理，预计释放 {fmt_bytes(s["auto_save"])}
+[规则推荐]   {s["rule"]} 个  → 命中 Live / DJ / Remix / 翻唱等特征
 [下载残留]   {s["residue"]} 个  → 命中 (1)(2) / 副本 / 0字节 / <30秒片段
 [待人工审查] {s["manual"]} 个  → 跨目录同曲低音质 / 指纹相似候选
 {"─" * 48}
-操作建议：优先核对【自动安全】分组并移入程序回收站，再按需筛查其余分类。{s["fp_note"]}"""
+提示：删除文件默认移入程序回收站，可随时点击「撤销删除」恢复。{s["fp_note"]}"""
 
 
 # ───────────────────────── 删除 / 撤销事务层 ─────────────────────────
 def do_delete(items: list[tuple[str, int]], mode: str) -> tuple[str, int, list[str]]:
-    """无 UI 依赖的删除事务执行器
-    返回: (batch_id, 成功处理数量, 错误消息列表)
-    """
     batch = uuid.uuid4().hex[:10]
     bdir = os.path.join(TRASH_ROOT, batch)
     conn = db()
@@ -493,7 +479,7 @@ def undo_last() -> tuple[bool, str]:
         shutil.rmtree(os.path.join(TRASH_ROOT, batch), ignore_errors=True)
         msg = f"已撤销批次 #{batch}，成功恢复 {n} 个文件至原路径。"
     else:
-        msg = f"批次 #{batch} 已记录回滚，但文件位于 Windows 系统回收站中，请在桌面回收站还原后点击「重新扫描」。"
+        msg = f"批次 #{batch} 已记录回滚，但文件位于 Windows 回收站中，请在桌面回收站还原后点击「重新扫描」。"
 
     conn.execute(
         "UPDATE files SET status='keep' WHERE path IN "
@@ -517,7 +503,7 @@ class ScanWorker(QThread):
 
     def run(self):
         conn = db()
-        if self.scan:
+        if self.scan and self.roots:
             allf = []
             for root in self.roots:
                 for dp, _, fns in os.walk(root):
@@ -546,7 +532,6 @@ class ScanWorker(QThread):
                 if i % 20 == 0 or i == n - 1:
                     self.progress.emit(i + 1, n, os.path.basename(path))
 
-            # 清理已不在磁盘上的旧记录
             for root in self.roots:
                 prefix = os.path.abspath(root) + os.sep
                 db_paths = [
@@ -566,61 +551,6 @@ class ScanWorker(QThread):
 
 
 # ───────────────────────── 对话框组件 ─────────────────────────
-class ConfirmDialog(QDialog):
-    """高危操作二次确认对话框：展示清单与释放空间，需手动输入 DELETE"""
-
-    def __init__(self, items: list[tuple[str, int]], mode_label: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("高危操作二次确认")
-        self.setMinimumWidth(540)
-        total = sum(s for _, s in items)
-        v = QVBoxLayout(self)
-        v.setSpacing(10)
-
-        banner = QLabel(
-            f"即将把 <b>{len(items)}</b> 个文件（共 <b>{fmt_bytes(total)}</b>）移入：<br>"
-            f"<span style='color:#D93025;font-weight:700;'>{mode_label}</span>"
-        )
-        banner.setStyleSheet(
-            "background:#FCE8E6; border:1px solid #F6AEA9; padding:10px; color:#202124;"
-        )
-        v.addWidget(banner)
-
-        v.addWidget(QLabel("待清理文件预览（前 15 项）："))
-        lst = QTextBrowser()
-        lst.setPlainText(
-            "\n".join(p for p, _ in items[:15])
-            + (f"\n…… 等共 {len(items)} 个文件" if len(items) > 15 else "")
-        )
-        lst.setFixedHeight(150)
-        v.addWidget(lst)
-
-        prompt = QLabel(
-            "为防止误操作，请在下方输入框键入 <b>DELETE</b> 以解锁确认按钮："
-        )
-        v.addWidget(prompt)
-        self.edit = QLineEdit()
-        self.edit.setPlaceholderText("在此输入 DELETE")
-        v.addWidget(self.edit)
-
-        bb = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        ok_btn = bb.button(QDialogButtonBox.StandardButton.Ok)
-        ok_btn.setText("确认移入回收站")
-        ok_btn.setObjectName("dangerBtn")
-        ok_btn.setEnabled(False)
-        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        bb.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondaryBtn")
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        v.addWidget(bb)
-
-        self.edit.textChanged.connect(
-            lambda: ok_btn.setEnabled(self.edit.text().strip() == "DELETE")
-        )
-
-
 class ReportDialog(QDialog):
     def __init__(self, stats: dict, parent=None):
         super().__init__(parent)
@@ -666,8 +596,6 @@ class ReportDialog(QDialog):
 
 
 class RulesDialog(QDialog):
-    """规则管理对话框：支持增删改与正则合法性预校验"""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("自定义规则引擎管理")
@@ -778,26 +706,10 @@ QMainWindow, QDialog {{
     background-color: #F8F9FA;
 }}
 
-/* 顶部工具栏与动作按钮 */
-QToolBar {{
+/* 双行操作面板 */
+QFrame#actionBar {{
     background-color: #FFFFFF;
-    border-bottom: 1px solid #DADCE0;
-    padding: 6px 10px;
-    spacing: 6px;
-}}
-QToolBar QToolButton {{
-    background-color: #FFFFFF;
-    color: #3C4043;
     border: 1px solid #DADCE0;
-    padding: 5px 12px;
-    font-weight: 500;
-}}
-QToolBar QToolButton:hover {{
-    background-color: #F1F3F4;
-    border-color: #BDC1C6;
-}}
-QToolBar QToolButton:pressed {{
-    background-color: #E8EAED;
 }}
 
 /* 主按钮（品牌蓝） */
@@ -805,7 +717,7 @@ QPushButton {{
     background-color: #1A73E8;
     color: #FFFFFF;
     border: 1px solid #1A73E8;
-    padding: 6px 16px;
+    padding: 6px 14px;
     font-weight: 600;
 }}
 QPushButton:hover {{
@@ -833,6 +745,23 @@ QPushButton#secondaryBtn:hover {{
     border-color: #BDC1C6;
 }}
 
+/* 自动清理按钮（翡翠绿） */
+QPushButton#autoCleanBtn {{
+    background-color: #188038;
+    color: #FFFFFF;
+    border: 1px solid #188038;
+    font-weight: 600;
+}}
+QPushButton#autoCleanBtn:hover {{
+    background-color: #137333;
+    border-color: #137333;
+}}
+QPushButton#autoCleanBtn:disabled {{
+    background-color: #E8EAED;
+    border-color: #DADCE0;
+    color: #9AA0A6;
+}}
+
 /* 高危按钮（警戒红） */
 QPushButton#dangerBtn {{
     background-color: #D93025;
@@ -855,7 +784,7 @@ QComboBox {{
     background-color: #FFFFFF;
     border: 1px solid #DADCE0;
     padding: 5px 10px;
-    min-width: 210px;
+    min-width: 195px;
     font-weight: 600;
 }}
 QComboBox#safeMode {{
@@ -949,71 +878,30 @@ QSplitter::handle {{
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MusicManager v1.2 — 本地音乐库审计与安全清理")
-        self.resize(1260, 760)
+        self.setWindowTitle("MusicManager v1.3 — 本地音乐库审计与安全清理")
+        self.resize(1220, 760)
+        self.setMinimumSize(920, 580)
         self.roots: list[str] = []
         self.worker: ScanWorker | None = None
         self.cur_path: str | None = None
 
-        self._build_toolbar()
         self._build_body()
         self._build_statusbar()
         self._bind_shortcuts()
         self.refresh_cats()
-        self.on_mode_changed(0)
+        self.on_mode_changed(1)  # 默认直接启用程序回收站模式，方便直接删除与一键撤销
 
-    def _build_toolbar(self):
-        tb = QToolBar("主工具栏")
-        tb.setMovable(False)
-        self.addToolBar(tb)
-
-        def add_act(text: str, fn, tip: str = ""):
-            a = QAction(text, self)
-            if tip:
-                a.setToolTip(tip)
-            a.triggered.connect(fn)
-            tb.addAction(a)
-            return a
-
-        add_act("📁 选择目录", self.pick_dir, "添加本地音乐根目录并开始扫描")
-        self.act_scan = add_act("🔄 重新扫描", self.rescan, "增量扫描目录变更")
-        add_act("⚙️ 重新分析", self.reanalyze, "按当前规则重新分类计算")
-        add_act("📋 规则管理", self.edit_rules, "自定义 Live/DJ/Remix 匹配正则")
-        add_act("📊 健康报告", self.show_report, "查看全库统计与导出 CSV")
-        add_act("↩️ 撤销删除", self.undo, "一键恢复最近一次移入程序回收站的文件")
-
-        tb.addSeparator()
-
-        self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText(
-            "🔍 搜索文件名 / 歌手 / 匹配原因 (Ctrl+F)..."
-        )
-        self.search_box.setMinimumWidth(240)
-        self.search_box.setClearButtonEnabled(True)
-        self.search_box.textChanged.connect(self.rebuild_view)
-        tb.addWidget(self.search_box)
-
-        spacer = QWidget()
-        spacer.setSizePolicy(
-            spacer.sizePolicy().Policy.Expanding, spacer.sizePolicy().Policy.Preferred
-        )
-        tb.addWidget(spacer)
-
-        self.mode = QComboBox()
-        self.mode.addItems(
-            [
-                "🛡️ 预览模式（只读安全）",
-                "🗑️ 删除模式：程序回收站（可撤销）",
-                "⚠️ 删除模式：Windows 系统回收站",
-            ]
-        )
-        self.mode.currentIndexChanged.connect(self.on_mode_changed)
-        tb.addWidget(self.mode)
-
-        self.btn_exec_delete = QPushButton("执行清理 (0)")
-        self.btn_exec_delete.setObjectName("dangerBtn")
-        self.btn_exec_delete.clicked.connect(self.delete_checked)
-        tb.addWidget(self.btn_exec_delete)
+    def _make_btn(
+        self, text: str, fn, obj_name: str = "", tip: str = ""
+    ) -> QPushButton:
+        btn = QPushButton(text)
+        if obj_name:
+            btn.setObjectName(obj_name)
+        if tip:
+            btn.setToolTip(tip)
+        btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        btn.clicked.connect(fn)
+        return btn
 
     def _build_body(self):
         central = QWidget()
@@ -1022,30 +910,131 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(10, 10, 10, 8)
         v.setSpacing(8)
 
-        # 顶部状态提示条
-        self.mode_banner = QLabel(
-            "当前处于【预览模式】：所有操作均为只读审计，不会改动磁盘文件。"
+        # 双行自适应操作面板（避免单行拥挤导致按钮被裁切）
+        panel = QFrame()
+        panel.setObjectName("actionBar")
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(10, 8, 10, 8)
+        pv.setSpacing(8)
+
+        # 第一行：目录扫描、分析、规则、报告 + 搜索框
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        row1.addWidget(
+            self._make_btn(
+                "📁 选择并扫描",
+                self.pick_and_scan,
+                tip="选择音乐文件夹并开始扫描（已有目录可直接点右侧「重新扫描」）",
+            )
         )
-        self.mode_banner.setStyleSheet(
-            "background:#E6F4EA; border:1px solid #CEEAD6; color:#137333; padding:6px 10px; font-weight:500;"
+        row1.addWidget(
+            self._make_btn(
+                "🔄 重新扫描",
+                self.rescan,
+                "secondaryBtn",
+                "对当前已选目录进行增量扫描",
+            )
         )
+        row1.addWidget(
+            self._make_btn(
+                "⚙️ 重新分析",
+                self.reanalyze,
+                "secondaryBtn",
+                "按最新规则重算分类，不重新读磁盘元数据",
+            )
+        )
+        row1.addWidget(
+            self._make_btn(
+                "📋 规则管理",
+                self.edit_rules,
+                "secondaryBtn",
+                "增删改 Live/DJ/Remix 等匹配正则",
+            )
+        )
+        row1.addWidget(
+            self._make_btn(
+                "📊 健康报告",
+                self.show_report,
+                "secondaryBtn",
+                "查看统计报告或导出 CSV",
+            )
+        )
+
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText("🔍 搜索文件名 / 歌手 / 原因 (Ctrl+F)")
+        self.search_box.setMinimumWidth(180)
+        self.search_box.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.textChanged.connect(self.rebuild_view)
+        row1.addWidget(self.search_box, 1)
+        pv.addLayout(row1)
+
+        # 第二行：回收站模式选择 + 一键自动清理 + 删除勾选 + 撤销删除
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        row2.addWidget(QLabel("清理目标："))
+
+        self.mode = QComboBox()
+        self.mode.addItems(
+            [
+                "🗑️ 程序回收站（可一键撤销）",
+                "⚠️ Windows 系统回收站",
+                "🛡️ 仅预览（只读不删）",
+            ]
+        )
+        self.mode.currentIndexChanged.connect(self.on_mode_changed)
+        row2.addWidget(self.mode)
+
+        row2.addStretch(1)
+
+        self.btn_auto_clean = self._make_btn(
+            "⚡ 自动清理安全项 (0)",
+            self.auto_clean_safe,
+            "autoCleanBtn",
+            "一键清理所有「自动安全」项（如存在有效 FLAC 时的同名有损文件），支持撤销",
+        )
+        row2.addWidget(self.btn_auto_clean)
+
+        self.btn_exec_delete = self._make_btn(
+            "🗑️ 删除勾选 (0)",
+            self.delete_checked,
+            "dangerBtn",
+            "直接将当前勾选的文件移入所选回收站（无需输入 DELETE）",
+        )
+        row2.addWidget(self.btn_exec_delete)
+
+        self.btn_undo = self._make_btn(
+            "↩️ 撤销删除",
+            self.undo,
+            "secondaryBtn",
+            "恢复最近一次移入程序回收站的文件批次",
+        )
+        row2.addWidget(self.btn_undo)
+
+        pv.addLayout(row2)
+        v.addWidget(panel)
+
+        # 模式状态横幅
+        self.mode_banner = QLabel()
+        self.mode_banner.setWordWrap(True)
         v.addWidget(self.mode_banner)
 
+        # 主工作区三栏分割
         sp = QSplitter(Qt.Orientation.Horizontal)
 
-        # 左侧分类导航树
         self.cats = QTreeWidget()
         self.cats.setHeaderLabel("审计分类导航")
-        self.cats.setMinimumWidth(190)
+        self.cats.setMinimumWidth(175)
         self.cats.setMaximumWidth(230)
         self.cats.currentItemChanged.connect(lambda *_: self.rebuild_view())
 
-        # 中间结果列表
         self.table = QTreeWidget()
         self.table.setHeaderLabels(
             ["文件 / 分组", "格式", "大小", "码率", "时长", "匹配原因"]
         )
-        for i, w_ in enumerate([310, 56, 80, 76, 66, 320]):
+        for i, w_ in enumerate([300, 56, 80, 76, 66, 300]):
             self.table.setColumnWidth(i, w_)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1054,11 +1043,11 @@ class MainWindow(QMainWindow):
         self.table.currentItemChanged.connect(self.on_detail)
         self.table.itemDoubleClicked.connect(self.on_double_click)
 
-        # 右侧详情检视面板
         right_panel = QFrame()
         right_panel.setStyleSheet(
             "QFrame { background:#FFFFFF; border:1px solid #DADCE0; }"
         )
+        right_panel.setMinimumWidth(260)
         dv = QVBoxLayout(right_panel)
         dv.setContentsMargins(10, 10, 10, 10)
         dv.setSpacing(8)
@@ -1077,11 +1066,8 @@ class MainWindow(QMainWindow):
         dv.addWidget(self.detail, 1)
 
         btns = QHBoxLayout()
-        self.b_play = QPushButton("▶ 试听播放")
-        self.b_play.clicked.connect(self.play)
-        self.b_loc = QPushButton("📂 打开所在位置")
-        self.b_loc.setObjectName("secondaryBtn")
-        self.b_loc.clicked.connect(self.locate)
+        self.b_play = self._make_btn("▶ 试听播放", self.play)
+        self.b_loc = self._make_btn("📂 打开位置", self.locate, "secondaryBtn")
         btns.addWidget(self.b_play)
         btns.addWidget(self.b_loc)
         dv.addLayout(btns)
@@ -1089,7 +1075,7 @@ class MainWindow(QMainWindow):
         sp.addWidget(self.cats)
         sp.addWidget(self.table)
         sp.addWidget(right_panel)
-        sp.setSizes([200, 720, 340])
+        sp.setSizes([190, 710, 320])
         v.addWidget(sp, 1)
 
         self.bar = QProgressBar()
@@ -1104,47 +1090,50 @@ class MainWindow(QMainWindow):
             "font-weight:700; color:#1A73E8; padding:0 10px;"
         )
         self.status.addPermanentWidget(self.lbl_checked_stat)
-        self.status.showMessage(f"就绪 | 数据存储目录：{DATA_DIR}")
+        self.status.showMessage(f"就绪 | 数据目录：{DATA_DIR}")
 
     def _bind_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search_box.setFocus)
 
     def on_mode_changed(self, idx: int):
-        if idx == 0:
+        # 0: 程序回收站, 1: Windows 回收站, 2: 只读预览
+        if idx == 2:
             self.mode.setObjectName("safeMode")
             self.mode_banner.setText(
-                "🛡️ 当前处于【预览模式】：只读审计，安全无副作用；如需清理请切换至右侧删除模式。"
+                "🛡️ 当前为【仅预览模式】：只读查看不移动文件。如需清理请切换为程序回收站或 Windows 回收站。"
             )
             self.mode_banner.setStyleSheet(
                 "background:#E6F4EA; border:1px solid #CEEAD6; color:#137333; padding:6px 10px; font-weight:500;"
             )
             self.btn_exec_delete.setEnabled(False)
+            self.btn_auto_clean.setEnabled(False)
         else:
             self.mode.setObjectName("dangerMode")
             target = (
-                "程序内置回收站（支持一键撤销）" if idx == 1 else "Windows 系统回收站"
+                "程序内置回收站（支持一键撤销）" if idx == 0 else "Windows 系统回收站"
             )
             self.mode_banner.setText(
-                f"⚠️ 当前处于【删除模式】→ 目标：{target}。点击右上角「执行清理」并输入 DELETE 后生效。"
+                f"⚡ 当前为【直接清理模式】→ 目标：{target}。点击「自动清理安全项」或「删除勾选」立即执行，无需输入验证码。"
             )
             self.mode_banner.setStyleSheet(
                 "background:#FCE8E6; border:1px solid #F6AEA9; color:#C5221F; padding:6px 10px; font-weight:600;"
             )
             self.btn_exec_delete.setEnabled(True)
+            self.btn_auto_clean.setEnabled(True)
         self.mode.style().unpolish(self.mode)
         self.mode.style().polish(self.mode)
 
     # ── 目录与扫描控制 ──
-    def pick_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择本地音乐根目录")
-        if d and d not in self.roots:
-            self.roots.append(d)
-        if self.roots:
-            self.rescan()
+    def pick_and_scan(self):
+        d = QFileDialog.getExistingDirectory(self, "选择本地音乐目录")
+        if not d:
+            return
+        self.roots = [d]
+        self._start(scan=True)
 
     def rescan(self):
         if not self.roots:
-            return self.pick_dir()
+            return self.pick_and_scan()
         self._start(scan=True)
 
     def reanalyze(self):
@@ -1168,7 +1157,7 @@ class MainWindow(QMainWindow):
         self.refresh_cats()
         self.rebuild_view()
         self.status.showMessage(
-            f"审计完成：共 {stats['total']} 个文件，可安全清理 {stats['auto']} 个。"
+            f"审计完成：共 {stats['total']} 个文件，自动安全项 {stats['auto']} 个。"
         )
         ReportDialog(stats, self).exec()
 
@@ -1197,6 +1186,9 @@ class MainWindow(QMainWindow):
         }
         total = sum(counts.values())
         pending = total - counts.get("keep", 0)
+        auto_cnt = counts.get("auto_delete", 0)
+        self.btn_auto_clean.setText(f"⚡ 自动清理安全项 ({auto_cnt})")
+
         top = QTreeWidgetItem([f"全部待处理 ({pending})"])
         top.setData(0, ROLE_PATH, "all")
         self.cats.addTopLevelItem(top)
@@ -1327,7 +1319,6 @@ class MainWindow(QMainWindow):
                 if f["status"] == "auto_delete":
                     gs.setdefault((f["dir"], f["stem"]), []).append(f)
             if gs:
-                # 一次性查询所有涉及的同目录同主干兄弟文件，避免循环内频繁开关连接
                 all_sibs = {}
                 for r in conn.execute(
                     f"SELECT {','.join(cols)} FROM files WHERE status!='trashed'"
@@ -1397,7 +1388,7 @@ class MainWindow(QMainWindow):
         self.lbl_checked_stat.setText(
             f"已勾选 {len(items)} 个文件 ({fmt_bytes(total_size)})"
         )
-        self.btn_exec_delete.setText(f"执行清理 ({len(items)})")
+        self.btn_exec_delete.setText(f"🗑️ 删除勾选 ({len(items)})")
 
     def on_detail(self, cur: QTreeWidgetItem | None, _):
         if cur is None or cur.data(0, ROLE_IS_GROUP):
@@ -1482,7 +1473,7 @@ class MainWindow(QMainWindow):
         if self.cur_path and os.path.exists(self.cur_path):
             subprocess.run(["explorer", "/select,", self.cur_path])
 
-    # ── 删除与撤销交互 ──
+    # ── 直接删除 / 一键自动清理 / 撤销 ──
     def collect_checked(self) -> list[tuple[str, int]]:
         items = []
         for i in range(self.table.topLevelItemCount()):
@@ -1493,33 +1484,24 @@ class MainWindow(QMainWindow):
                     items.append((c.data(0, ROLE_PATH), c.data(0, ROLE_SIZE) or 0))
         return items
 
-    def delete_checked(self):
-        if self.mode.currentIndex() == 0:
+    def _current_delete_mode(self) -> str | None:
+        idx = self.mode.currentIndex()
+        if idx == 2:
             QMessageBox.information(
                 self,
                 "当前为只读预览模式",
-                "为防止误删，请先在右上角下拉框切换为「删除模式：程序回收站（可撤销）」。",
+                "请先将「清理目标」切换为程序回收站或 Windows 回收站。",
             )
-            return
-        items = self.collect_checked()
-        if not items:
-            QMessageBox.information(self, "未选择文件", "请先勾选需要清理的音频文件。")
-            return
+            return None
+        return "bin" if idx == 0 else "send2trash"
 
-        is_bin = self.mode.currentIndex() == 1
-        mode_label = (
-            "程序内置回收站（支持点击「撤销删除」整批恢复）"
-            if is_bin
-            else "Windows 系统回收站"
-        )
-        if ConfirmDialog(items, mode_label, self).exec() != QDialog.DialogCode.Accepted:
-            return
-
-        mode_key = "bin" if is_bin else "send2trash"
+    def _run_delete_batch(
+        self, items: list[tuple[str, int]], mode_key: str, action_label: str
+    ):
         batch, ok_cnt, errs = do_delete(items, mode_key)
-        target_name = "程序回收站" if is_bin else "Windows 系统回收站"
+        target_name = "程序回收站" if mode_key == "bin" else "Windows 系统回收站"
         self.status.showMessage(
-            f"批次 #{batch} 执行完毕：成功移入{target_name} {ok_cnt} 个文件。"
+            f"{action_label}完成（批次 #{batch}）：已移入{target_name} {ok_cnt} 个文件，可随时点「撤销删除」。"
         )
         if errs:
             QMessageBox.warning(
@@ -1530,6 +1512,35 @@ class MainWindow(QMainWindow):
             )
         self.refresh_cats()
         self.rebuild_view()
+
+    def delete_checked(self):
+        mode_key = self._current_delete_mode()
+        if not mode_key:
+            return
+        items = self.collect_checked()
+        if not items:
+            QMessageBox.information(self, "未勾选文件", "请先勾选需要清理的曲目。")
+            return
+        self._run_delete_batch(items, mode_key, "勾选清理")
+
+    def auto_clean_safe(self):
+        mode_key = self._current_delete_mode()
+        if not mode_key:
+            return
+        conn = db()
+        safe_items = [
+            (r[0], r[1] or 0)
+            for r in conn.execute(
+                "SELECT path, size FROM files WHERE status='auto_delete'"
+            ).fetchall()
+        ]
+        conn.close()
+        if not safe_items:
+            QMessageBox.information(
+                self, "无自动安全项", "当前没有可自动清理的安全项。"
+            )
+            return
+        self._run_delete_batch(safe_items, mode_key, "自动清理")
 
     def undo(self):
         ok, msg = undo_last()
