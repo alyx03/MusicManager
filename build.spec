@@ -1,5 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
-# build.spec — MusicManager 打包配置（适配 PySide6-Essentials）
+import os
+
+local_app = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+ico_file = os.path.join(local_app, "MusicManager", "ui_assets", "MusicManager.ico")
+icon_arg = ico_file if os.path.exists(ico_file) else None
+
 a = Analysis(
     ['music_manager.py'],
     pathex=[],
@@ -7,7 +12,7 @@ a = Analysis(
     datas=[],
     hiddenimports=[
         'mutagen.mp3', 'mutagen.flac', 'mutagen.mp4',
-        'mutagen.ogg', 'mutagen.wav', 'mutagen.asf',
+        'mutagen.ogg', 'mutagen.wave', 'mutagen.asf',
         'send2trash',
     ],
     hookspath=[],
@@ -30,9 +35,9 @@ exe = EXE(
     pyz, a.scripts, [],
     exclude_binaries=True,
     name='MusicManager',
-    console=False,          # GUI 程序不弹黑窗；调试闪退时临时改为 True
-    icon=None,              # 有 icon.ico 就改成 'icon.ico'
-    upx=False,              # UPX 对 PySide6 兼容性差，保持关闭
+    console=False,
+    icon=icon_arg,
+    upx=False,
 )
 
 coll = COLLECT(

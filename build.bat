@@ -28,7 +28,13 @@ if errorlevel 1 (
 )
 
 echo [3/4] 生成发布压缩包...
-powershell -Command "Compress-Archive -Path 'dist\MusicManager\*' -DestinationPath 'dist\MusicManager-v1.0.0-win64.zip' -Force"
+timeout /t 2 /nobreak >nul
+powershell -NoProfile -Command "Compress-Archive -Path 'dist\MusicManager\*' -DestinationPath 'dist\MusicManager-v1.0.0-win64.zip' -Force"
+if errorlevel 1 (
+    echo 压缩失败：dist\MusicManager 目录可能正被杀毒软件或资源管理器占用，请稍后再试
+    pause
+    exit /b 1
+)
 
 echo [4/4] 验证产物...
 if exist dist\MusicManager\MusicManager.exe (

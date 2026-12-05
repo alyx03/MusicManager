@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MusicManager v1.3 — Win11 本地音乐库审计与安全清理工具
+"""MusicManager v1.4 — Win11 本地音乐库审计与安全清理工具
 用法:
   GUI      : python music_manager.py
   P0 审计  : python music_manager.py --audit D:\\Music
@@ -22,13 +22,15 @@ from datetime import datetime
 import mutagen
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import (
-    QAction,
     QFont,
     QColor,
     QPainter,
+    QPainterPath,
     QPen,
     QBrush,
     QPixmap,
+    QIcon,
+    QLinearGradient,
     QKeySequence,
     QShortcut,
 )
@@ -74,6 +76,7 @@ else:
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "music_manager.db")
 TRASH_ROOT = os.path.join(DATA_DIR, "Trash")
+ICON_ICO_PATH = os.path.join(DATA_DIR, "ui_assets", "MusicManager.ico")
 
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".ogg", ".wav", ".aac", ".wma"}
 LOSSY_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".wma"}
@@ -87,13 +90,25 @@ EXT_RANK = {
     ".wma": 40,
 }
 RESIDUE_PAT = re.compile(r"\(\d+\)|（\d+）|副本|未命名|_高清|新文件夹", re.I)
-DEFAULT_RULES = [
-    ("现场版", r"live|演唱会|现场"),
-    ("DJ/Remix", r"\bdj\b|remix|混音|extended mix|加快|慢速"),
-    ("纯音乐/伴奏", r"instrumental|伴奏|karaoke|off ?vocal"),
-    ("翻唱", r"cover|翻唱|翻自"),
-    ("Demo/片段", r"demo|试听|片段|preview"),
+
+# (规则名称, 正则表达式, 默认是否启用: 1=默认启用, 0=可选预设)
+PRESET_RULES: list[tuple[str, str, int]] = [
+    # 默认启用的 5 条核心规则
+    ("现场版", r"live|演唱会|现场", 1),
+    ("DJ/Remix", r"\bdj\b|remix|混音|extended mix|加快|慢速", 1),
+    ("纯音乐/伴奏", r"instrumental|伴奏|karaoke|off ?vocal", 1),
+    ("翻唱", r"cover|翻唱|翻自", 1),
+    ("Demo/片段", r"demo|试听|片段|preview", 1),
+    # 市面常见场景可选规则（默认关闭，按需在「规则管理」勾选启用）
+    ("铃声/彩铃", r"铃声|ringtone|彩铃|闹钟|提示音", 0),
+    ("影视/游戏原声", r"\bost\b|主题曲|片尾曲|插曲|\bbgm\b|游戏原声|宣传曲", 0),
+    ("纯人声/清唱", r"acappella|a capella|清唱|干声|人声", 0),
+    ("串烧/合集", r"串烧|medley|合集|精选|全集|mixtape", 0),
+    ("低码率/压缩标注", r"\b128k\b|\b64k\b|128kbps|64kbps|样片|剪辑版", 0),
+    ("纯假名/日文曲名", r"[ぁ-ゔァ-ヴー]{2,}", 0),
+    ("纯韩文曲名", r"[가-힣]{2,}", 0),
 ]
+
 PRI = {"manual_review": 1, "rule_suspect": 2, "residue": 3, "auto_delete": 4}
 CAT_NAME = {
     "auto": "自动安全",
@@ -107,7 +122,120 @@ ROLE_SIZE = Qt.ItemDataRole.UserRole + 1
 ROLE_IS_GROUP = Qt.ItemDataRole.UserRole + 2
 
 
-# ───────────────────────── 自绘高对比复选框图标 ─────────────────────────
+# ───────────────────────── 应用图标与复选框资源生成 ─────────────────────────
+def render_app_pixmap(size: int) -> QPixmap:
+    """绘制高辨识度 MusicManager 应用徽章（渐变圆角底 + 音符 + 扫描弧）"""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    s = float(size)
+    pad = s * 0.06
+    radius = s * 0.22
+
+    grad = QLinearGradient(0, 0, s, s)
+    grad.setColorAt(0.0, QColor("#2575FC"))
+    grad.setColorAt(1.0, QColor("#13547A"))
+
+    bg_path = QPainterPath()
+    bg_path.addRoundedRect(pad, pad, s - 2 * pad, s - 2 * pad, radius, radius)
+    p.fillPath(bg_path, QBrush(grad))
+
+    # 外圈细边框
+    p.setPen(QPen(QColor(255, 255, 255, 65), max(1.0, s * 0.02)))
+    p.drawPath(bg_path)
+
+    # 左侧/中心音符主体
+    pen_w = max(1.8, s * 0.065)
+    note_pen = QPen(QColor("#FFFFFF"), pen_w)
+    note_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    note_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(note_pen)
+    p.setBrush(QBrush(QColor("#FFFFFF")))
+
+    stem_x = s * 0.56
+    top_y = s * 0.24
+    bot_y = s * 0.64
+    p.drawLine(stem_x, top_y, stem_x, bot_y)
+
+    # 音符横梁
+    beam_path = QPainterPath()
+    beam_path.moveTo(stem_x, top_y)
+    beam_path.lineTo(s * 0.74, top_y + s * 0.06)
+    beam_path.lineTo(s * 0.74, top_y + s * 0.16)
+    beam_path.lineTo(stem_x, top_y + s * 0.10)
+    beam_path.closeSubpath()
+    p.fillPath(beam_path, QBrush(QColor("#FFFFFF")))
+
+    # 音符符头（椭圆）
+    rx = s * 0.125
+    ry = s * 0.09
+    p.drawEllipse(stem_x - rx * 1.45, bot_y - ry * 0.6, rx * 2, ry * 2)
+
+    # 右下角翡翠绿审计对勾徽标
+    badge_r = s * 0.19
+    badge_cx = s * 0.74
+    badge_cy = s * 0.74
+    p.setPen(QPen(QColor("#FFFFFF"), max(1.5, s * 0.03)))
+    p.setBrush(QBrush(QColor("#1E8E3E")))
+    p.drawEllipse(badge_cx - badge_r, badge_cy - badge_r, badge_r * 2, badge_r * 2)
+
+    chk_pen = QPen(QColor("#FFFFFF"), max(1.6, s * 0.055))
+    chk_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    chk_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(chk_pen)
+    p.drawLine(
+        badge_cx - badge_r * 0.45,
+        badge_cy,
+        badge_cx - badge_r * 0.08,
+        badge_cy + badge_r * 0.38,
+    )
+    p.drawLine(
+        badge_cx - badge_r * 0.08,
+        badge_cy + badge_r * 0.38,
+        badge_cx + badge_r * 0.48,
+        badge_cy - badge_r * 0.35,
+    )
+
+    p.end()
+    return pm
+
+
+def ensure_app_icon() -> QIcon:
+    """生成多尺寸 .ico 文件并返回应用级 QIcon"""
+    os.makedirs(os.path.dirname(ICON_ICO_PATH), exist_ok=True)
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    icon = QIcon()
+    for sz in sizes:
+        icon.addPixmap(render_app_pixmap(sz))
+
+    # 优先用 Pillow 写入标准多分辨率 ICO（若已安装）；否则退回 Qt 保存
+    try:
+        from PIL import Image
+
+        pil_imgs = []
+        for sz in sizes:
+            tmp_png = os.path.join(os.path.dirname(ICON_ICO_PATH), f"_tmp_{sz}.png")
+            render_app_pixmap(sz).save(tmp_png, "PNG")
+            pil_imgs.append(Image.open(tmp_png).convert("RGBA"))
+        pil_imgs[-1].save(
+            ICON_ICO_PATH,
+            format="ICO",
+            sizes=[(im.width, im.height) for im in pil_imgs],
+        )
+        for im in pil_imgs:
+            im.close()
+        for sz in sizes:
+            tmp_png = os.path.join(os.path.dirname(ICON_ICO_PATH), f"_tmp_{sz}.png")
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
+    except Exception:
+        render_app_pixmap(256).save(ICON_ICO_PATH, "ICO")
+
+    return icon
+
+
 def make_checkbox_icons(out_dir: str) -> dict[str, str]:
     icon_dir = os.path.join(out_dir, "ui_assets")
     os.makedirs(icon_dir, exist_ok=True)
@@ -160,6 +288,24 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+def sync_preset_rules(conn: sqlite3.Connection, overwrite_existing: bool = False):
+    """同步预设规则库：首次初始化写入全部预设；恢复默认时按需重置"""
+    if overwrite_existing:
+        conn.execute("DELETE FROM rules")
+        conn.executemany(
+            "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,?)",
+            [(n, p, en) for n, p, en in PRESET_RULES],
+        )
+        return
+
+    existing_names = {r[0] for r in conn.execute("SELECT name FROM rules").fetchall()}
+    missing = [(n, p, en) for n, p, en in PRESET_RULES if n not in existing_names]
+    if missing:
+        conn.executemany(
+            "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,?)", missing
+        )
+
+
 def init_db():
     conn = db()
     conn.executescript("""
@@ -176,10 +322,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS rules(
       id INTEGER PRIMARY KEY, name TEXT, pattern TEXT, enabled INTEGER DEFAULT 1);
     """)
-    if not conn.execute("SELECT 1 FROM rules LIMIT 1").fetchone():
-        conn.executemany(
-            "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,1)", DEFAULT_RULES
-        )
+    sync_preset_rules(conn, overwrite_existing=False)
     conn.commit()
     conn.close()
 
@@ -401,7 +544,7 @@ def report_text(s: dict) -> str:
 格式分布     {fmt or "无"}
 {"─" * 48}
 [自动安全]   {s["auto"]} 个  → 可一键自动清理，预计释放 {fmt_bytes(s["auto_save"])}
-[规则推荐]   {s["rule"]} 个  → 命中 Live / DJ / Remix / 翻唱等特征
+[规则推荐]   {s["rule"]} 个  → 命中已启用规则特征
 [下载残留]   {s["residue"]} 个  → 命中 (1)(2) / 副本 / 0字节 / <30秒片段
 [待人工审查] {s["manual"]} 个  → 跨目录同曲低音质 / 指纹相似候选
 {"─" * 48}
@@ -596,67 +739,74 @@ class ReportDialog(QDialog):
 
 
 class RulesDialog(QDialog):
+    """规则管理对话框：支持预设场景按需勾选启用、自定义增删改、恢复默认与正则校验"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("自定义规则引擎管理")
-        self.resize(600, 400)
+        self.setWindowTitle("规则引擎管理（默认保留核心 5 条，可选内置多场景预设）")
+        self.resize(740, 470)
+        self._all_rows: list[tuple[str, str, int]] = []
+
         v = QVBoxLayout(self)
         v.setSpacing(10)
 
-        tip = QLabel("启用的正则表达式将匹配「文件名」与「歌曲标题」（不区分大小写）：")
+        top_bar = QHBoxLayout()
+        tip = QLabel(
+            "勾选「启用」参与本次扫描/分析；未勾选的可选规则平时不生效，按需开启："
+        )
         tip.setStyleSheet("color:#5F6368;")
-        v.addWidget(tip)
+        top_bar.addWidget(tip, 1)
+
+        top_bar.addWidget(QLabel("视图筛选："))
+        self.filter_cmb = QComboBox()
+        self.filter_cmb.addItems(["全部规则", "仅已启用", "仅可选未启用"])
+        self.filter_cmb.setMinimumWidth(135)
+        self.filter_cmb.currentIndexChanged.connect(self._on_filter_changed)
+        top_bar.addWidget(self.filter_cmb)
+        v.addLayout(top_bar)
 
         self.tw = QTableWidget(0, 3)
-        self.tw.setHorizontalHeaderLabels(
-            ["规则名称", "正则表达式 (Regex)", "启用状态"]
-        )
-        self.tw.setColumnWidth(0, 140)
-        self.tw.setColumnWidth(1, 330)
+        self.tw.setHorizontalHeaderLabels(["规则名称", "正则表达式 (Regex)", "启用"])
+        self.tw.setColumnWidth(0, 165)
+        self.tw.setColumnWidth(1, 455)
+        self.tw.setColumnWidth(2, 65)
         self.tw.horizontalHeader().setStretchLastSection(True)
         v.addWidget(self.tw)
 
         h = QHBoxLayout()
         b_add = QPushButton("+ 新增规则")
         b_add.setObjectName("secondaryBtn")
-        b_add.clicked.connect(lambda: self.add("", "", 1))
+        b_add.clicked.connect(lambda: self._append_table_row("", "", 1))
+
         b_del = QPushButton("删除选中行")
         b_del.setObjectName("secondaryBtn")
         b_del.clicked.connect(self.del_row)
+
+        b_preset = QPushButton("补充缺失预设")
+        b_preset.setObjectName("secondaryBtn")
+        b_preset.setToolTip("补充尚未添加到列表的内置场景规则（不覆盖已有规则）")
+        b_preset.clicked.connect(self.add_missing_presets)
+
+        b_reset = QPushButton("恢复默认规则库")
+        b_reset.setObjectName("secondaryBtn")
+        b_reset.setToolTip("重置为内置预设：默认启用前 5 条，其余可选规则恢复未启用")
+        b_reset.clicked.connect(self.reset_defaults)
+
         b_save = QPushButton("保存并重新分析")
         b_save.clicked.connect(self.save)
+
         h.addWidget(b_add)
         h.addWidget(b_del)
+        h.addWidget(b_preset)
+        h.addWidget(b_reset)
         h.addStretch()
         h.addWidget(b_save)
         v.addLayout(h)
+
         self.load()
 
-    def load(self):
-        conn = db()
-        rows = conn.execute(
-            "SELECT name,pattern,enabled FROM rules ORDER BY id"
-        ).fetchall()
-        conn.close()
-        self.tw.setRowCount(0)
-        for name, pat, en in rows:
-            self.add(name, pat, en)
-
-    def add(self, name: str = "", pat: str = "", en: int = 1):
-        r = self.tw.rowCount()
-        self.tw.insertRow(r)
-        self.tw.setItem(r, 0, QTableWidgetItem(name))
-        self.tw.setItem(r, 1, QTableWidgetItem(pat))
-        it = QTableWidgetItem()
-        it.setCheckState(Qt.CheckState.Checked if en else Qt.CheckState.Unchecked)
-        self.tw.setItem(r, 2, it)
-
-    def del_row(self):
-        for r in sorted({i.row() for i in self.tw.selectedIndexes()}, reverse=True):
-            self.tw.removeRow(r)
-
-    def save(self):
-        validated = []
+    def _collect_table_rows(self) -> list[tuple[str, str, int]]:
+        out = []
         for r in range(self.tw.rowCount()):
             name = (self.tw.item(r, 0).text() if self.tw.item(r, 0) else "").strip()
             pat = (self.tw.item(r, 1).text() if self.tw.item(r, 1) else "").strip()
@@ -666,11 +816,104 @@ class RulesDialog(QDialog):
                 and self.tw.item(r, 2).checkState() == Qt.CheckState.Checked
                 else 0
             )
+            out.append((name, pat, en))
+        return out
+
+    def _render_rows(self, rows: list[tuple[str, str, int]]):
+        mode = self.filter_cmb.currentIndex()  # 0: 全部, 1: 仅启用, 2: 仅未启用
+        self.tw.setRowCount(0)
+        for name, pat, en in rows:
+            if mode == 1 and not en:
+                continue
+            if mode == 2 and en:
+                continue
+            self._append_table_row(name, pat, en)
+
+    def _append_table_row(self, name: str = "", pat: str = "", en: int = 1):
+        r = self.tw.rowCount()
+        self.tw.insertRow(r)
+        self.tw.setItem(r, 0, QTableWidgetItem(name))
+        self.tw.setItem(r, 1, QTableWidgetItem(pat))
+        it = QTableWidgetItem()
+        it.setCheckState(Qt.CheckState.Checked if en else Qt.CheckState.Unchecked)
+        self.tw.setItem(r, 2, it)
+
+    def _on_filter_changed(self):
+        # 切换筛选前先暂存当前可见行的编辑，再重绘
+        current_visible = self._collect_table_rows()
+        mode = self.filter_cmb.currentIndex()
+        merged = []
+        vis_iter = iter(current_visible)
+        for name, pat, en in self._all_rows:
+            matched = (mode == 0) or (mode == 1 and en) or (mode == 2 and not en)
+            if matched:
+                try:
+                    merged.append(next(vis_iter))
+                except StopIteration:
+                    merged.append((name, pat, en))
+            else:
+                merged.append((name, pat, en))
+        # 追加用户在筛选视图下新加的行
+        for extra in vis_iter:
+            merged.append(extra)
+        self._all_rows = merged
+        self._render_rows(self._all_rows)
+
+    def load(self):
+        conn = db()
+        rows = conn.execute(
+            "SELECT name,pattern,enabled FROM rules ORDER BY id"
+        ).fetchall()
+        conn.close()
+        self._all_rows = [(n, p, en) for n, p, en in rows]
+        self._render_rows(self._all_rows)
+
+    def del_row(self):
+        for r in sorted({i.row() for i in self.tw.selectedIndexes()}, reverse=True):
+            self.tw.removeRow(r)
+
+    def add_missing_presets(self):
+        cur_rows = self._collect_table_rows()
+        existing = {n for n, _, _ in cur_rows if n}
+        added = 0
+        for n, p, en in PRESET_RULES:
+            if n not in existing:
+                cur_rows.append((n, p, en))
+                added += 1
+        if added == 0:
+            QMessageBox.information(self, "已是最新", "所有内置场景规则均已在列表中。")
+            return
+        self._all_rows = cur_rows
+        self.filter_cmb.setCurrentIndex(0)
+        self._render_rows(self._all_rows)
+        QMessageBox.information(
+            self,
+            "已补充预设",
+            f"已补充 {added} 条内置场景规则（默认未启用，勾选即可使用）。",
+        )
+
+    def reset_defaults(self):
+        ans = QMessageBox.question(
+            self,
+            "确认恢复默认规则库",
+            "将重置规则列表为内置预设（前 5 条默认启用，其余可选规则默认未启用）。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._all_rows = [(n, p, en) for n, p, en in PRESET_RULES]
+        self.filter_cmb.setCurrentIndex(0)
+        self._render_rows(self._all_rows)
+
+    def save(self):
+        self._on_filter_changed()
+        validated = []
+        for idx, (name, pat, en) in enumerate(self._all_rows):
             if not name and not pat:
                 continue
             if not name or not pat:
                 QMessageBox.warning(
-                    self, "校验失败", f"第 {r + 1} 行规则名称或正则不能为空。"
+                    self, "校验失败", f"第 {idx + 1} 行规则名称或正则表达式不能为空。"
                 )
                 return
             try:
@@ -679,7 +922,7 @@ class RulesDialog(QDialog):
                 QMessageBox.warning(
                     self,
                     "正则表达式语法错误",
-                    f"第 {r + 1} 行 [{name}] 正则无效：\n{e}",
+                    f"第 {idx + 1} 行 [{name}] 正则无效：\n{e}",
                 )
                 return
             validated.append((name, pat, en))
@@ -706,7 +949,7 @@ QMainWindow, QDialog {{
     background-color: #F8F9FA;
 }}
 
-/* 双行操作面板 */
+/* 双行自适应操作面板 */
 QFrame#actionBar {{
     background-color: #FFFFFF;
     border: 1px solid #DADCE0;
@@ -876,9 +1119,10 @@ QSplitter::handle {{
 
 # ───────────────────────── 主窗口 ─────────────────────────
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, app_icon: QIcon):
         super().__init__()
-        self.setWindowTitle("MusicManager v1.3 — 本地音乐库审计与安全清理")
+        self.setWindowIcon(app_icon)
+        self.setWindowTitle("MusicManager v1.4 — 本地音乐库审计与安全清理")
         self.resize(1220, 760)
         self.setMinimumSize(920, 580)
         self.roots: list[str] = []
@@ -889,7 +1133,7 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._bind_shortcuts()
         self.refresh_cats()
-        self.on_mode_changed(1)  # 默认直接启用程序回收站模式，方便直接删除与一键撤销
+        self.on_mode_changed(0)
 
     def _make_btn(
         self, text: str, fn, obj_name: str = "", tip: str = ""
@@ -910,21 +1154,19 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(10, 10, 10, 8)
         v.setSpacing(8)
 
-        # 双行自适应操作面板（避免单行拥挤导致按钮被裁切）
         panel = QFrame()
         panel.setObjectName("actionBar")
         pv = QVBoxLayout(panel)
         pv.setContentsMargins(10, 8, 10, 8)
         pv.setSpacing(8)
 
-        # 第一行：目录扫描、分析、规则、报告 + 搜索框
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         row1.addWidget(
             self._make_btn(
                 "📁 选择并扫描",
                 self.pick_and_scan,
-                tip="选择音乐文件夹并开始扫描（已有目录可直接点右侧「重新扫描」）",
+                tip="选择音乐文件夹并开始扫描",
             )
         )
         row1.addWidget(
@@ -948,7 +1190,7 @@ class MainWindow(QMainWindow):
                 "📋 规则管理",
                 self.edit_rules,
                 "secondaryBtn",
-                "增删改 Live/DJ/Remix 等匹配正则",
+                "启用/停用可选场景规则或自定义正则",
             )
         )
         row1.addWidget(
@@ -971,7 +1213,6 @@ class MainWindow(QMainWindow):
         row1.addWidget(self.search_box, 1)
         pv.addLayout(row1)
 
-        # 第二行：回收站模式选择 + 一键自动清理 + 删除勾选 + 撤销删除
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         row2.addWidget(QLabel("清理目标："))
@@ -993,7 +1234,7 @@ class MainWindow(QMainWindow):
             "⚡ 自动清理安全项 (0)",
             self.auto_clean_safe,
             "autoCleanBtn",
-            "一键清理所有「自动安全」项（如存在有效 FLAC 时的同名有损文件），支持撤销",
+            "一键清理所有「自动安全」项，支持随时撤销",
         )
         row2.addWidget(self.btn_auto_clean)
 
@@ -1001,7 +1242,7 @@ class MainWindow(QMainWindow):
             "🗑️ 删除勾选 (0)",
             self.delete_checked,
             "dangerBtn",
-            "直接将当前勾选的文件移入所选回收站（无需输入 DELETE）",
+            "直接将当前勾选的文件移入所选回收站",
         )
         row2.addWidget(self.btn_exec_delete)
 
@@ -1016,12 +1257,10 @@ class MainWindow(QMainWindow):
         pv.addLayout(row2)
         v.addWidget(panel)
 
-        # 模式状态横幅
         self.mode_banner = QLabel()
         self.mode_banner.setWordWrap(True)
         v.addWidget(self.mode_banner)
 
-        # 主工作区三栏分割
         sp = QSplitter(Qt.Orientation.Horizontal)
 
         self.cats = QTreeWidget()
@@ -1096,7 +1335,6 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search_box.setFocus)
 
     def on_mode_changed(self, idx: int):
-        # 0: 程序回收站, 1: Windows 回收站, 2: 只读预览
         if idx == 2:
             self.mode.setObjectName("safeMode")
             self.mode_banner.setText(
@@ -1113,7 +1351,7 @@ class MainWindow(QMainWindow):
                 "程序内置回收站（支持一键撤销）" if idx == 0 else "Windows 系统回收站"
             )
             self.mode_banner.setText(
-                f"⚡ 当前为【直接清理模式】→ 目标：{target}。点击「自动清理安全项」或「删除勾选」立即执行，无需输入验证码。"
+                f"⚡ 当前为【直接清理模式】→ 目标：{target}。点击「自动清理安全项」或「删除勾选」立即执行。"
             )
             self.mode_banner.setStyleSheet(
                 "background:#FCE8E6; border:1px solid #F6AEA9; color:#C5221F; padding:6px 10px; font-weight:600;"
@@ -1123,7 +1361,6 @@ class MainWindow(QMainWindow):
         self.mode.style().unpolish(self.mode)
         self.mode.style().polish(self.mode)
 
-    # ── 目录与扫描控制 ──
     def pick_and_scan(self):
         d = QFileDialog.getExistingDirectory(self, "选择本地音乐目录")
         if not d:
@@ -1167,7 +1404,6 @@ class MainWindow(QMainWindow):
         conn.close()
         return s
 
-    # ── 分类导航与结果渲染 ──
     def refresh_cats(self):
         conn = db()
         counts = dict(
@@ -1473,7 +1709,6 @@ class MainWindow(QMainWindow):
         if self.cur_path and os.path.exists(self.cur_path):
             subprocess.run(["explorer", "/select,", self.cur_path])
 
-    # ── 直接删除 / 一键自动清理 / 撤销 ──
     def collect_checked(self) -> list[tuple[str, int]]:
         items = []
         for i in range(self.table.topLevelItemCount()):
@@ -1631,9 +1866,11 @@ def main():
         audit_cli(sys.argv[2])
         return
     app = QApplication(sys.argv)
+    app_icon = ensure_app_icon()
+    app.setWindowIcon(app_icon)
     cb_icons = make_checkbox_icons(DATA_DIR)
     app.setStyleSheet(build_qss(cb_icons))
-    win = MainWindow()
+    win = MainWindow(app_icon)
     win.show()
     sys.exit(app.exec())
 
