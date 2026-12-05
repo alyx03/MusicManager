@@ -1,0 +1,38 @@
+name: Build Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install PySide6-Essentials mutagen send2trash pyinstaller
+
+      - name: Build
+        run: pyinstaller build.spec --noconfirm --clean
+
+      - name: Zip
+        shell: powershell
+        run: |
+          Compress-Archive -Path 'dist\MusicManager\*'
+            -DestinationPath 'MusicManager-${{ github.ref_name }}-win64.zip'
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MusicManager-*.zip
+          body: |
+            解压后双击 MusicManager.exe 即可，无需安装 Python。
+            如被杀毒软件误报请添加信任（PyInstaller 打包常见现象）。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

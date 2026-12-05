@@ -1,0 +1,4 @@
+PySide6-Essentials>=6.6
+mutagen>=1.47
+send2trash>=1.8
+pyinstaller>=6.0
