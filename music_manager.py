@@ -1,17 +1,38 @@
 # -*- coding: utf-8 -*-
-"""MusicManager — Win11 本地音乐库审计与安全清理工具
+"""MusicManager v1.2 — Win11 本地音乐库审计与安全清理工具
 用法:
   GUI      : python music_manager.py
   P0 审计  : python music_manager.py --audit D:\\Music
 """
 
-import os, sys, re, csv, json, uuid, shutil, sqlite3, unicodedata, difflib, subprocess
+import os
+import sys
+import re
+import csv
+import json
+import uuid
+import shutil
+import sqlite3
+import unicodedata
+import difflib
+import subprocess
 from collections import Counter
 from datetime import datetime
 
 import mutagen
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QAction, QFont, QColor
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QRectF
+from PySide6.QtGui import (
+    QAction,
+    QFont,
+    QColor,
+    QPainter,
+    QPen,
+    QBrush,
+    QPixmap,
+    QIcon,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -36,12 +57,27 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QToolBar,
     QComboBox,
+    QMenu,
+    QFrame,
 )
 
-# ───────────────────────── 常量与配置 ─────────────────────────
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, "music_manager.db")
-TRASH_ROOT = os.path.join(APP_DIR, "Trash")
+# ───────────────────────── 路径与全局常量 ─────────────────────────
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 便携模式检测：程序目录存在 portable.flag 时将数据存于同级，否则存于 %LOCALAPPDATA%\MusicManager
+if os.path.exists(os.path.join(APP_DIR, "portable.flag")):
+    DATA_DIR = APP_DIR
+else:
+    local_app = os.environ.get("LOCALAPPDATA", APP_DIR)
+    DATA_DIR = os.path.join(local_app, "MusicManager")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "music_manager.db")
+TRASH_ROOT = os.path.join(DATA_DIR, "Trash")
+
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".ogg", ".wav", ".aac", ".wma"}
 LOSSY_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".wma"}
 EXT_RANK = {
@@ -69,11 +105,62 @@ CAT_NAME = {
     "manual": "待人工审查",
 }
 
+ROLE_PATH = Qt.ItemDataRole.UserRole
+ROLE_SIZE = Qt.ItemDataRole.UserRole + 1
+ROLE_IS_GROUP = Qt.ItemDataRole.UserRole + 2
 
-# ───────────────────────── 数据库 ─────────────────────────
-def db():
-    conn = sqlite3.connect(DB_PATH)
+
+# ───────────────────────── 自绘高对比复选框图标 ─────────────────────────
+def make_checkbox_icons(out_dir: str) -> dict[str, str]:
+    """运行时通过 QPainter 生成高对比复选框 PNG 供 QSS 引用，零外部资源依赖"""
+    icon_dir = os.path.join(out_dir, "ui_assets")
+    os.makedirs(icon_dir, exist_ok=True)
+    paths = {}
+
+    def render(name: str, state: str):
+        pm = QPixmap(18, 18)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(1.5, 1.5, 15.0, 15.0)
+        if state == "unchecked":
+            p.setPen(QPen(QColor("#80868B"), 1.6))
+            p.setBrush(QBrush(QColor("#FFFFFF")))
+            p.drawRect(rect)
+        elif state == "checked":
+            p.setPen(QPen(QColor("#1A73E8"), 1.6))
+            p.setBrush(QBrush(QColor("#1A73E8")))
+            p.drawRect(rect)
+            pen = QPen(QColor("#FFFFFF"), 2.2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(4, 9, 8, 13)
+            p.drawLine(8, 13, 14, 5)
+        elif state == "indeterminate":
+            p.setPen(QPen(QColor("#1A73E8"), 1.6))
+            p.setBrush(QBrush(QColor("#1A73E8")))
+            p.drawRect(rect)
+            pen = QPen(QColor("#FFFFFF"), 2.2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawLine(5, 9, 13, 9)
+        p.end()
+        fp = os.path.join(icon_dir, f"{name}.png")
+        pm.save(fp, "PNG")
+        paths[name] = fp.replace("\\", "/")
+
+    render("cb_unchecked", "unchecked")
+    render("cb_checked", "checked")
+    render("cb_indeterminate", "indeterminate")
+    return paths
+
+
+# ───────────────────────── 数据库层 ─────────────────────────
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -85,11 +172,14 @@ def init_db():
       stem TEXT, ext TEXT, title TEXT, artist TEXT, album TEXT,
       duration REAL, bitrate INTEGER, size INTEGER, mtime REAL,
       fingerprint TEXT, status TEXT DEFAULT 'keep', match_reason TEXT DEFAULT '');
+    CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+    CREATE INDEX IF NOT EXISTS idx_files_dir_stem ON files(dir, stem);
     CREATE TABLE IF NOT EXISTS operations(
       id INTEGER PRIMARY KEY, batch_id TEXT, file_path TEXT,
       size INTEGER, action TEXT, ts DATETIME DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS rules(
-      id INTEGER PRIMARY KEY, name TEXT, pattern TEXT, enabled INTEGER DEFAULT 1);""")
+      id INTEGER PRIMARY KEY, name TEXT, pattern TEXT, enabled INTEGER DEFAULT 1);
+    """)
     if not conn.execute("SELECT 1 FROM rules LIMIT 1").fetchone():
         conn.executemany(
             "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,1)", DEFAULT_RULES
@@ -98,21 +188,25 @@ def init_db():
     conn.close()
 
 
-def parse_filename(name):
+def parse_filename(name: str) -> tuple[str, str]:
     stem = os.path.splitext(name)[0]
     m = re.match(r"^(.+?)\s*[-–—]\s*(.+)$", stem)
     return (m.group(1).strip(), m.group(2).strip()) if m else ("", stem)
 
 
-def norm(s):
+def norm(s: str) -> str:
     if not s:
         return ""
     s = unicodedata.normalize("NFKC", s).lower()
-    s = re.sub(r"[\(\[\{（【].*?[\)\]\}）】]", " ", s)
+    # 循环剥离嵌套括号噪声
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"[\(\[\{（【][^\(\[\{（【\)\]\}）】]*[\)\]\}）】]", " ", s)
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", s)
 
 
-def read_meta(path):
+def read_meta(path: str) -> dict:
     size = os.path.getsize(path)
     title = artist = album = ""
     dur = bitrate = sr = 0
@@ -141,7 +235,7 @@ def read_meta(path):
 
 
 # ─────────────────── 分析引擎（策略 A/B/C + 规则 + 残留） ───────────────────
-def fp_of(conn, f):
+def fp_of(conn: sqlite3.Connection, f: dict) -> str | None:
     row = conn.execute(
         "SELECT fingerprint FROM files WHERE id=?", (f["id"],)
     ).fetchone()
@@ -162,11 +256,11 @@ def fp_of(conn, f):
     return None
 
 
-def rank(f):
+def rank(f: dict) -> tuple[int, int, int]:
     return (EXT_RANK.get(f["ext"], 0), f["bitrate"] or 0, f["size"] or 0)
 
 
-def analyze(conn, deep_fp=False):
+def analyze(conn: sqlite3.Connection, deep_fp: bool = False) -> dict:
     """全库重算状态；返回统计 dict"""
     conn.execute(
         "UPDATE files SET status='keep', match_reason='' WHERE status!='trashed'"
@@ -180,24 +274,24 @@ def analyze(conn, deep_fp=False):
     ]
     marked = {}
 
-    def mark(f, status, reason):
+    def mark(f: dict, status: str, reason: str):
         cur = marked.get(f["id"])
         if cur is None or PRI[status] > PRI[cur[0]]:
             marked[f["id"]] = (status, reason)
 
-    # 下载残留 (N3)
+    # 1. 下载残留检测
     for f in files:
         rs = []
         if f["size"] == 0:
-            rs.append("0 字节文件")
-        if 0 < f["duration"] < 30:
-            rs.append("时长<30秒(疑似片段)")
+            rs.append("0 字节空文件")
+        if 0 < (f["duration"] or 0) < 30:
+            rs.append("时长<30秒(疑似试听片段)")
         if RESIDUE_PAT.search(f["basename"]) or RESIDUE_PAT.search(f["title"] or ""):
-            rs.append("文件名含残留特征")
+            rs.append("文件名含重复下载标记")
         if rs:
             mark(f, "residue", "下载残留：" + "；".join(rs))
 
-    # 规则引擎 (R3'/N5)
+    # 2. 可编辑规则引擎
     rules = conn.execute("SELECT name,pattern FROM rules WHERE enabled=1").fetchall()
     for f in files:
         text = f["basename"] + " \x01 " + (f["title"] or "")
@@ -209,17 +303,23 @@ def analyze(conn, deep_fp=False):
             except re.error:
                 pass
 
-    # 策略A：同目录同主干有无损 → 删有损 (R1/R2)
+    # 3. 策略A：同目录同主干存在健康无损 (.flac) → 标记有损文件为自动安全
     groupsA = {}
     for f in files:
         groupsA.setdefault((f["dir"], f["stem"]), []).append(f)
     for grp in groupsA.values():
-        if any(g["ext"] == ".flac" for g in grp):
+        has_valid_flac = any(
+            g["ext"] == ".flac"
+            and (g["size"] or 0) > 100 * 1024
+            and (g["duration"] or 0) >= 30
+            for g in grp
+        )
+        if has_valid_flac:
             for g in grp:
                 if g["ext"] in LOSSY_EXTS:
-                    mark(g, "auto_delete", "策略A：同目录存在同名 FLAC(无损)")
+                    mark(g, "auto_delete", "策略A：同目录存在同名有效 FLAC 无损版本")
 
-    # 策略B：标签归一化比对 (N2/N4)
+    # 4. 策略B：标签归一化比对
     groupsB = {}
     for f in files:
         k = (norm(f["artist"]), norm(f["title"]))
@@ -237,11 +337,11 @@ def analyze(conn, deep_fp=False):
                 f"策略B：与《{top['basename']}》同歌手同曲名，音质较低",
             )
 
-    # 策略C：指纹（可选）
+    # 5. 策略C：声学指纹（可选）
     fp_note = ""
     if deep_fp:
         if not shutil.which("fpcalc"):
-            fp_note = "（策略C未启用：未找到 fpcalc.exe）"
+            fp_note = "（策略C未启用：未在系统路径或程序目录找到 fpcalc.exe）"
         else:
             bydur = {}
             for f in files:
@@ -271,7 +371,7 @@ def analyze(conn, deep_fp=False):
                         mark(
                             worse,
                             "manual_review",
-                            f"策略C：与《{other['basename']}》指纹相似 {sim:.0%}",
+                            f"策略C：与《{other['basename']}》声学指纹相似度 {sim:.0%}",
                         )
 
     for fid, (st, reason) in marked.items():
@@ -296,36 +396,48 @@ def analyze(conn, deep_fp=False):
     }
 
 
-def report_text(s):
-    gb = lambda n: f"{n / 1024**3:.1f} GB" if n > 1024**3 else f"{n / 1024**2:.1f} MB"
+def fmt_bytes(n: int) -> str:
+    if n >= 1024**3:
+        return f"{n / 1024**3:.2f} GB"
+    return f"{n / 1024**2:.1f} MB"
+
+
+def report_text(s: dict) -> str:
     fmt = " | ".join(
-        f"{k[1:]} {v}" for k, v in sorted(s["fmt"].items(), key=lambda x: -x[1])
+        f"{k[1:].upper()} {v}" for k, v in sorted(s["fmt"].items(), key=lambda x: -x[1])
     )
-    return f"""扫描完成{"─" * 36}
-总文件数   {s["total"]:,}
-总大小     {gb(s["total_size"])}
-格式分布   {fmt}
-{"─" * 36}
-策略A 重复   {s["auto"]} 个 → 可删，节省 {gb(s["auto_save"])}   [自动安全]
-策略B 标签重复 → 待审查
-规则命中     {s["rule"]} 个 → 疑似 Live/DJ/Remix/翻唱…，待审查
-下载残留     {s["residue"]} 个 → (1)(2)/副本/0字节/片段
-策略B+C     {s["manual"]} 个 → 待人工审查
-{"─" * 36}
-建议：先处理【自动安全】{s["auto"]} 项，再审查【规则推荐】{s["rule"]} 项。{s["fp_note"]}"""
+    return f"""全库健康审计报告 {"─" * 32}
+总文件数     {s["total"]:,} 个
+总占用空间   {fmt_bytes(s["total_size"])}
+格式分布     {fmt or "无"}
+{"─" * 48}
+[自动安全]   {s["auto"]} 个  → 建议直接清理，预计释放 {fmt_bytes(s["auto_save"])}
+[规则推荐]   {s["rule"]} 个  → 命中 Live / DJ / Remix / 翻唱等特征，待确认
+[下载残留]   {s["residue"]} 个  → 命中 (1)(2) / 副本 / 0字节 / <30秒片段
+[待人工审查] {s["manual"]} 个  → 跨目录同曲低音质 / 指纹相似候选
+{"─" * 48}
+操作建议：优先核对【自动安全】分组并移入程序回收站，再按需筛查其余分类。{s["fp_note"]}"""
 
 
-# ───────────────────────── 删除 / 撤销 ─────────────────────────
-def do_delete(items, mode):
-    """items: [(path,size)] ; mode: 'bin'(程序回收站,可撤销) / 'send2trash'"""
+# ───────────────────────── 删除 / 撤销事务层 ─────────────────────────
+def do_delete(items: list[tuple[str, int]], mode: str) -> tuple[str, int, list[str]]:
+    """无 UI 依赖的删除事务执行器
+    返回: (batch_id, 成功处理数量, 错误消息列表)
+    """
     batch = uuid.uuid4().hex[:10]
     bdir = os.path.join(TRASH_ROOT, batch)
     conn = db()
     if mode == "bin":
         os.makedirs(bdir, exist_ok=True)
     manifest = []
+    errors = []
+    success_count = 0
+
     for seq, (p, size) in enumerate(items):
         try:
+            if not os.path.exists(p):
+                errors.append(f"文件已不存在：{p}")
+                continue
             if mode == "send2trash":
                 from send2trash import send2trash
 
@@ -336,34 +448,42 @@ def do_delete(items, mode):
                 manifest.append({"orig": p, "trash": tgt})
             conn.execute("UPDATE files SET status='trashed' WHERE path=?", (p,))
             conn.execute(
-                "INSERT INTO operations(batch_id,file_path,size,action)"
-                " VALUES(?,?,?,'trash')",
+                "INSERT INTO operations(batch_id,file_path,size,action) VALUES(?,?,?,'trash')",
                 (batch, p, size),
             )
-        except OSError as e:
-            QMessageBox.warning(None, "跳过", f"{p}\n{e}")
+            success_count += 1
+        except Exception as e:
+            errors.append(f"{p} → {e}")
+
     if mode == "bin":
-        with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False)
+        if manifest:
+            with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+        else:
+            shutil.rmtree(bdir, ignore_errors=True)
+
     conn.commit()
     conn.close()
-    return batch, len(manifest)
+    return batch, success_count, errors
 
 
-def undo_last():
+def undo_last() -> tuple[bool, str]:
     conn = db()
     row = conn.execute(
         "SELECT batch_id FROM operations WHERE action='trash' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     if not row:
         conn.close()
-        return "没有可撤销的删除批次。"
+        return False, "当前没有可撤销的删除批次。"
     batch = row[0]
     mpath = os.path.join(TRASH_ROOT, batch, "manifest.json")
-    msg = f"已撤销批次 #{batch}。"
     if os.path.exists(mpath):
         n = 0
-        for it in json.load(open(mpath, encoding="utf-8")):
+        with open(mpath, encoding="utf-8") as f:
+            entries = json.load(f)
+        for it in entries:
+            if not os.path.exists(it["trash"]):
+                continue
             if os.path.exists(it["orig"]):
                 b, e = os.path.splitext(it["orig"])
                 os.rename(it["orig"], f"{b}.冲突{datetime.now():%H%M%S}{e}")
@@ -371,9 +491,10 @@ def undo_last():
             shutil.move(it["trash"], it["orig"])
             n += 1
         shutil.rmtree(os.path.join(TRASH_ROOT, batch), ignore_errors=True)
-        msg = f"已撤销批次 #{batch}，恢复 {n} 个文件。"
+        msg = f"已撤销批次 #{batch}，成功恢复 {n} 个文件至原路径。"
     else:
-        msg += "文件在 Windows 回收站中，请手动还原后点击“重新扫描”。"
+        msg = f"批次 #{batch} 已记录回滚，但文件位于 Windows 系统回收站中，请在桌面回收站还原后点击「重新扫描」。"
+
     conn.execute(
         "UPDATE files SET status='keep' WHERE path IN "
         "(SELECT file_path FROM operations WHERE batch_id=?)",
@@ -382,15 +503,15 @@ def undo_last():
     conn.execute("UPDATE operations SET action='restore' WHERE batch_id=?", (batch,))
     conn.commit()
     conn.close()
-    return msg
+    return True, msg
 
 
-# ───────────────────────── 后台线程 ─────────────────────────
+# ───────────────────────── 后台扫描线程 ─────────────────────────
 class ScanWorker(QThread):
     progress = Signal(int, int, str)
     done = Signal(dict)
 
-    def __init__(self, roots, deep_fp=False, scan=True):
+    def __init__(self, roots: list[str], deep_fp: bool = False, scan: bool = True):
         super().__init__()
         self.roots, self.deep_fp, self.scan = roots, deep_fp, scan
 
@@ -404,154 +525,182 @@ class ScanWorker(QThread):
                         if os.path.splitext(fn)[1].lower() in AUDIO_EXTS:
                             allf.append(os.path.join(dp, fn))
             n = len(allf)
+            existing_paths = set()
             for i, path in enumerate(allf):
+                existing_paths.add(path)
                 try:
                     st = os.stat(path)
                     old = conn.execute(
                         "SELECT mtime,size FROM files WHERE path=?", (path,)
-                    ).fetchone()  # N7 增量
+                    ).fetchone()
                     if old and abs(old[0] - st.st_mtime) < 2 and old[1] == st.st_size:
+                        if i % 50 == 0 or i == n - 1:
+                            self.progress.emit(i + 1, n, os.path.basename(path))
                         continue
                     base = os.path.basename(path)
                     stem = os.path.splitext(base)[0]
                     m = read_meta(path)
-                    conn.execute(
-                        "INSERT INTO files(path,dir,basename,stem,ext,title,"
-                        "artist,album,duration,bitrate,size,mtime,fingerprint) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                        "ON CONFLICT(path) DO UPDATE SET title=?,artist=?,album=?,"
-                        "duration=?,bitrate=?,size=?,mtime=?",
-                        (
-                            path,
-                            os.path.dirname(path),
-                            base,
-                            stem,
-                            os.path.splitext(base)[1].lower(),
-                            m["title"],
-                            m["artist"],
-                            m["album"],
-                            m["duration"],
-                            m["bitrate"],
-                            m["size"],
-                            st.st_mtime,
-                            None,
-                            m["title"],
-                            m["artist"],
-                            m["album"],
-                            m["duration"],
-                            m["bitrate"],
-                            m["size"],
-                            st.st_mtime,
-                        ),
-                    )
+                    upsert(conn, path, st, m, base, stem)
                 except OSError:
                     pass
                 if i % 20 == 0 or i == n - 1:
                     self.progress.emit(i + 1, n, os.path.basename(path))
+
+            # 清理已不在磁盘上的旧记录
+            for root in self.roots:
+                prefix = os.path.abspath(root) + os.sep
+                db_paths = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT path FROM files WHERE status!='trashed' AND path LIKE ?",
+                        (prefix + "%",),
+                    ).fetchall()
+                ]
+                for dp_file in db_paths:
+                    if dp_file not in existing_paths and not os.path.exists(dp_file):
+                        conn.execute("DELETE FROM files WHERE path=?", (dp_file,))
             conn.commit()
         stats = analyze(conn, self.deep_fp)
         conn.close()
         self.done.emit(stats)
 
 
-# ───────────────────────── 对话框 ─────────────────────────
+# ───────────────────────── 对话框组件 ─────────────────────────
 class ConfirmDialog(QDialog):
-    """删除确认：显示清单，需输入 DELETE"""
+    """高危操作二次确认对话框：展示清单与释放空间，需手动输入 DELETE"""
 
-    def __init__(self, items, parent=None):
+    def __init__(self, items: list[tuple[str, int]], mode_label: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("确认移入回收站")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("高危操作二次确认")
+        self.setMinimumWidth(540)
         total = sum(s for _, s in items)
         v = QVBoxLayout(self)
-        info = QLabel(
-            f"共 <b>{len(items)}</b> 个文件，总计 <b>{total / 1024**2:.1f} MB</b>"
-            f"。<br>前 10 个："
+        v.setSpacing(10)
+
+        banner = QLabel(
+            f"即将把 <b>{len(items)}</b> 个文件（共 <b>{fmt_bytes(total)}</b>）移入：<br>"
+            f"<span style='color:#D93025;font-weight:700;'>{mode_label}</span>"
         )
-        info.setTextFormat(Qt.TextFormat.RichText)
-        v.addWidget(info)
+        banner.setStyleSheet(
+            "background:#FCE8E6; border:1px solid #F6AEA9; padding:10px; color:#202124;"
+        )
+        v.addWidget(banner)
+
+        v.addWidget(QLabel("待清理文件预览（前 15 项）："))
         lst = QTextBrowser()
         lst.setPlainText(
-            "\n".join(p for p, _ in items[:10]) + ("\n…" if len(items) > 10 else "")
+            "\n".join(p for p, _ in items[:15])
+            + (f"\n…… 等共 {len(items)} 个文件" if len(items) > 15 else "")
         )
-        lst.setFixedHeight(140)
+        lst.setFixedHeight(150)
         v.addWidget(lst)
-        v.addWidget(QLabel("此操作移入程序回收站（可撤销）。请输入 DELETE 以确认："))
+
+        prompt = QLabel(
+            "为防止误操作，请在下方输入框键入 <b>DELETE</b> 以解锁确认按钮："
+        )
+        v.addWidget(prompt)
         self.edit = QLineEdit()
+        self.edit.setPlaceholderText("在此输入 DELETE")
         v.addWidget(self.edit)
+
         bb = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        ok_btn = bb.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("确认移入回收站")
+        ok_btn.setObjectName("dangerBtn")
+        ok_btn.setEnabled(False)
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondaryBtn")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
-        ok = bb.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(False)
+
         self.edit.textChanged.connect(
-            lambda: ok.setEnabled(self.edit.text().strip() == "DELETE")
+            lambda: ok_btn.setEnabled(self.edit.text().strip() == "DELETE")
         )
 
 
 class ReportDialog(QDialog):
-    def __init__(self, stats, parent=None):
+    def __init__(self, stats: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("全库健康报告 (N1)")
-        self.setMinimumSize(560, 420)
+        self.setWindowTitle("全库健康审计报告")
+        self.setMinimumSize(580, 420)
         v = QVBoxLayout(self)
+        v.setSpacing(10)
         tb = QTextBrowser()
         tb.setFont(QFont("Consolas", 10))
         tb.setPlainText(report_text(stats))
         v.addWidget(tb)
+
         h = QHBoxLayout()
-        b1 = QPushButton("导出 CSV 清单")
-        b1.clicked.connect(self.export_csv)
-        b2 = QPushButton("关闭")
-        b2.clicked.connect(self.accept)
-        h.addWidget(b1)
+        b_csv = QPushButton("导出 CSV 完整清单")
+        b_csv.setObjectName("secondaryBtn")
+        b_csv.clicked.connect(self.export_csv)
+        b_ok = QPushButton("开始审查")
+        b_ok.clicked.connect(self.accept)
+        h.addWidget(b_csv)
         h.addStretch()
-        h.addWidget(b2)
+        h.addWidget(b_ok)
         v.addLayout(h)
 
     def export_csv(self):
         fn, _ = QFileDialog.getSaveFileName(
-            self, "导出", "music_report.csv", "CSV (*.csv)"
+            self, "导出健康报告 CSV", "music_audit_report.csv", "CSV (*.csv)"
         )
         if not fn:
             return
         conn = db()
         with open(fn, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow(["路径", "状态", "原因", "大小字节", "时长秒", "码率"])
+            w.writerow(
+                ["文件路径", "状态", "判定依据", "大小(字节)", "时长(秒)", "码率(bps)"]
+            )
             for r in conn.execute(
-                "SELECT path,status,match_reason,size,duration,bitrate"
-                " FROM files ORDER BY status,path"
+                "SELECT path,status,match_reason,size,duration,bitrate "
+                "FROM files WHERE status!='trashed' ORDER BY status,path"
             ):
                 w.writerow(r)
         conn.close()
-        QMessageBox.information(self, "完成", f"已导出：{fn}")
+        QMessageBox.information(self, "导出成功", f"审计清单已导出至：\n{fn}")
 
 
 class RulesDialog(QDialog):
-    """规则管理 (N5)：增删改默认规则集"""
+    """规则管理对话框：支持增删改与正则合法性预校验"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("规则管理（R3'：黑名单的可维护升级版）")
-        self.resize(560, 380)
+        self.setWindowTitle("自定义规则引擎管理")
+        self.resize(600, 400)
         v = QVBoxLayout(self)
+        v.setSpacing(10)
+
+        tip = QLabel("启用的正则表达式将匹配「文件名」与「歌曲标题」（不区分大小写）：")
+        tip.setStyleSheet("color:#5F6368;")
+        v.addWidget(tip)
+
         self.tw = QTableWidget(0, 3)
-        self.tw.setHorizontalHeaderLabels(["名称", "正则", "启用"])
+        self.tw.setHorizontalHeaderLabels(
+            ["规则名称", "正则表达式 (Regex)", "启用状态"]
+        )
+        self.tw.setColumnWidth(0, 140)
+        self.tw.setColumnWidth(1, 330)
         self.tw.horizontalHeader().setStretchLastSection(True)
         v.addWidget(self.tw)
+
         h = QHBoxLayout()
-        for txt, fn in (
-            ("添加", self.add),
-            ("删除选中", self.del_row),
-            ("保存", self.save),
-        ):
-            b = QPushButton(txt)
-            b.clicked.connect(fn)
-            h.addWidget(b)
+        b_add = QPushButton("+ 新增规则")
+        b_add.setObjectName("secondaryBtn")
+        b_add.clicked.connect(lambda: self.add("", "", 1))
+        b_del = QPushButton("删除选中行")
+        b_del.setObjectName("secondaryBtn")
+        b_del.clicked.connect(self.del_row)
+        b_save = QPushButton("保存并重新分析")
+        b_save.clicked.connect(self.save)
+        h.addWidget(b_add)
+        h.addWidget(b_del)
+        h.addStretch()
+        h.addWidget(b_save)
         v.addLayout(h)
         self.load()
 
@@ -565,7 +714,7 @@ class RulesDialog(QDialog):
         for name, pat, en in rows:
             self.add(name, pat, en)
 
-    def add(self, name="", pat="", en=1):
+    def add(self, name: str = "", pat: str = "", en: int = 1):
         r = self.tw.rowCount()
         self.tw.insertRow(r)
         self.tw.setItem(r, 0, QTableWidgetItem(name))
@@ -579,131 +728,415 @@ class RulesDialog(QDialog):
             self.tw.removeRow(r)
 
     def save(self):
+        validated = []
+        for r in range(self.tw.rowCount()):
+            name = (self.tw.item(r, 0).text() if self.tw.item(r, 0) else "").strip()
+            pat = (self.tw.item(r, 1).text() if self.tw.item(r, 1) else "").strip()
+            en = (
+                1
+                if self.tw.item(r, 2)
+                and self.tw.item(r, 2).checkState() == Qt.CheckState.Checked
+                else 0
+            )
+            if not name and not pat:
+                continue
+            if not name or not pat:
+                QMessageBox.warning(
+                    self, "校验失败", f"第 {r + 1} 行规则名称或正则不能为空。"
+                )
+                return
+            try:
+                re.compile(pat)
+            except re.error as e:
+                QMessageBox.warning(
+                    self,
+                    "正则表达式语法错误",
+                    f"第 {r + 1} 行 [{name}] 正则无效：\n{e}",
+                )
+                return
+            validated.append((name, pat, en))
+
         conn = db()
         conn.execute("DELETE FROM rules")
-        for r in range(self.tw.rowCount()):
-            name = self.tw.item(r, 0).text().strip()
-            pat = self.tw.item(r, 1).text().strip()
-            en = 1 if self.tw.item(r, 2).checkState() == Qt.CheckState.Checked else 0
-            if name and pat:
-                conn.execute(
-                    "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,?)",
-                    (name, pat, en),
-                )
+        conn.executemany(
+            "INSERT INTO rules(name,pattern,enabled) VALUES(?,?,?)", validated
+        )
         conn.commit()
         conn.close()
         self.accept()
 
 
-# ───────────────────────── 主窗口 ─────────────────────────
-QSS = """
-* { font-family:'Segoe UI','Microsoft YaHei'; font-size:12px; }
-QMainWindow,QDialog { background:#f3f4f6; }
-QToolBar { background:#ffffff; border-bottom:1px solid #d5d9de; padding:4px; spacing:4px; }
-QTreeWidget,QTableWidget,QTextBrowser,QLineEdit {
-  background:#ffffff; border:1px solid #d5d9de;
-  selection-background-color:#d2e3fc; selection-color:#174ea6; }
-QHeaderView::section { background:#eef1f4; border:none;
-  border-right:1px solid #d5d9de; border-bottom:1px solid #d5d9de;
-  padding:5px 8px; font-weight:600; color:#3c4043; }
-QPushButton { background:#1a73e8; color:#fff; border:1px solid #1a73e8;
-  padding:5px 14px; font-weight:600; }
-QPushButton:hover { background:#1765cc; }
-QPushButton:disabled { background:#c4c7c5; border-color:#c4c7c5; }
-QProgressBar { border:1px solid #d5d9de; background:#fff; text-align:center; }
-QProgressBar::chunk { background:#1a73e8; }
-QStatusBar { background:#eef1f4; color:#5f6368; }
-QSplitter::handle { background:#d5d9de; width:1px; }
-QLabel#head { font-size:15px; font-weight:600; color:#202124; padding:4px; }
+# ───────────────────────── 现代桌面 UI 样式表 ─────────────────────────
+def build_qss(cb_icons: dict[str, str]) -> str:
+    return f"""
+* {{
+    font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei';
+    font-size: 13px;
+    color: #202124;
+}}
+QMainWindow, QDialog {{
+    background-color: #F8F9FA;
+}}
+
+/* 顶部工具栏与动作按钮 */
+QToolBar {{
+    background-color: #FFFFFF;
+    border-bottom: 1px solid #DADCE0;
+    padding: 6px 10px;
+    spacing: 6px;
+}}
+QToolBar QToolButton {{
+    background-color: #FFFFFF;
+    color: #3C4043;
+    border: 1px solid #DADCE0;
+    padding: 5px 12px;
+    font-weight: 500;
+}}
+QToolBar QToolButton:hover {{
+    background-color: #F1F3F4;
+    border-color: #BDC1C6;
+}}
+QToolBar QToolButton:pressed {{
+    background-color: #E8EAED;
+}}
+
+/* 主按钮（品牌蓝） */
+QPushButton {{
+    background-color: #1A73E8;
+    color: #FFFFFF;
+    border: 1px solid #1A73E8;
+    padding: 6px 16px;
+    font-weight: 600;
+}}
+QPushButton:hover {{
+    background-color: #1765CC;
+    border-color: #1765CC;
+}}
+QPushButton:pressed {{
+    background-color: #1557B0;
+}}
+QPushButton:disabled {{
+    background-color: #E8EAED;
+    border-color: #DADCE0;
+    color: #9AA0A6;
+}}
+
+/* 次要按钮（白底描边） */
+QPushButton#secondaryBtn {{
+    background-color: #FFFFFF;
+    color: #3C4043;
+    border: 1px solid #DADCE0;
+    font-weight: 500;
+}}
+QPushButton#secondaryBtn:hover {{
+    background-color: #F1F3F4;
+    border-color: #BDC1C6;
+}}
+
+/* 高危按钮（警戒红） */
+QPushButton#dangerBtn {{
+    background-color: #D93025;
+    color: #FFFFFF;
+    border: 1px solid #D93025;
+    font-weight: 600;
+}}
+QPushButton#dangerBtn:hover {{
+    background-color: #B31412;
+    border-color: #B31412;
+}}
+QPushButton#dangerBtn:disabled {{
+    background-color: #F1F3F4;
+    border-color: #DADCE0;
+    color: #9AA0A6;
+}}
+
+/* 模式选择器 */
+QComboBox {{
+    background-color: #FFFFFF;
+    border: 1px solid #DADCE0;
+    padding: 5px 10px;
+    min-width: 210px;
+    font-weight: 600;
+}}
+QComboBox#safeMode {{
+    background-color: #E6F4EA;
+    border: 1px solid #81C995;
+    color: #137333;
+}}
+QComboBox#dangerMode {{
+    background-color: #FCE8E6;
+    border: 1px solid #F6AEA9;
+    color: #C5221F;
+}}
+
+/* 输入框与过滤栏 */
+QLineEdit {{
+    background-color: #FFFFFF;
+    border: 1px solid #DADCE0;
+    padding: 6px 10px;
+}}
+QLineEdit:focus {{
+    border: 1px solid #1A73E8;
+}}
+
+/* 树形与表格控件 */
+QTreeWidget, QTableWidget, QTextBrowser {{
+    background-color: #FFFFFF;
+    border: 1px solid #DADCE0;
+    outline: none;
+}}
+QTreeWidget::item {{
+    padding: 5px 4px;
+    border-bottom: 1px solid #F1F3F4;
+}}
+QTreeWidget::item:hover {{
+    background-color: #F8F9FA;
+}}
+QTreeWidget::item:selected {{
+    background-color: #E8F0FE;
+    color: #1967D2;
+}}
+QHeaderView::section {{
+    background-color: #F1F3F4;
+    border: none;
+    border-right: 1px solid #DADCE0;
+    border-bottom: 1px solid #DADCE0;
+    padding: 6px 8px;
+    font-weight: 600;
+    color: #3C4043;
+}}
+
+/* 自绘高对比复选框 */
+QTreeWidget::indicator {{
+    width: 18px;
+    height: 18px;
+}}
+QTreeWidget::indicator:unchecked {{
+    image: url({cb_icons["cb_unchecked"]});
+}}
+QTreeWidget::indicator:checked {{
+    image: url({cb_icons["cb_checked"]});
+}}
+QTreeWidget::indicator:indeterminate {{
+    image: url({cb_icons["cb_indeterminate"]});
+}}
+
+/* 进度条与状态栏 */
+QProgressBar {{
+    border: 1px solid #DADCE0;
+    background-color: #FFFFFF;
+    text-align: center;
+    height: 18px;
+    font-size: 12px;
+}}
+QProgressBar::chunk {{
+    background-color: #1A73E8;
+}}
+QStatusBar {{
+    background-color: #FFFFFF;
+    border-top: 1px solid #DADCE0;
+    color: #5F6368;
+    padding: 2px 8px;
+}}
+QSplitter::handle {{
+    background-color: #DADCE0;
+    width: 1px;
+}}
 """
 
 
+# ───────────────────────── 主窗口 ─────────────────────────
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MusicManager — 本地音乐库审计与清理")
-        self.resize(1180, 720)
-        self.roots = []
-        self.worker = None
+        self.setWindowTitle("MusicManager v1.2 — 本地音乐库审计与安全清理")
+        self.resize(1260, 760)
+        self.roots: list[str] = []
+        self.worker: ScanWorker | None = None
+        self.cur_path: str | None = None
 
-        tb = QToolBar()
+        self._build_toolbar()
+        self._build_body()
+        self._build_statusbar()
+        self._bind_shortcuts()
+        self.refresh_cats()
+        self.on_mode_changed(0)
+
+    def _build_toolbar(self):
+        tb = QToolBar("主工具栏")
+        tb.setMovable(False)
         self.addToolBar(tb)
 
-        def add_btn(text, fn):
+        def add_act(text: str, fn, tip: str = ""):
             a = QAction(text, self)
+            if tip:
+                a.setToolTip(tip)
             a.triggered.connect(fn)
             tb.addAction(a)
             return a
 
-        add_btn("选择音乐目录…", self.pick_dir)
-        self.act_scan = add_btn("重新扫描", self.rescan)
-        add_btn("重新分析", self.reanalyze)
-        add_btn("规则管理", self.edit_rules)
-        add_btn("健康报告", self.show_report)
-        add_btn("导出 CSV", lambda: ReportDialog(self.quick_stats()).export_csv())
-        add_btn("撤销上次删除", self.undo)
-        w = QWidget()
-        tb.addWidget(w)
+        add_act("📁 选择目录", self.pick_dir, "添加本地音乐根目录并开始扫描")
+        self.act_scan = add_act("🔄 重新扫描", self.rescan, "增量扫描目录变更")
+        add_act("⚙️ 重新分析", self.reanalyze, "按当前规则重新分类计算")
+        add_act("📋 规则管理", self.edit_rules, "自定义 Live/DJ/Remix 匹配正则")
+        add_act("📊 健康报告", self.show_report, "查看全库统计与导出 CSV")
+        add_act("↩️ 撤销删除", self.undo, "一键恢复最近一次移入程序回收站的文件")
+
+        tb.addSeparator()
+
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText(
+            "🔍 搜索文件名 / 歌手 / 匹配原因 (Ctrl+F)..."
+        )
+        self.search_box.setMinimumWidth(240)
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.textChanged.connect(self.rebuild_view)
+        tb.addWidget(self.search_box)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(
+            spacer.sizePolicy().Policy.Expanding, spacer.sizePolicy().Policy.Preferred
+        )
+        tb.addWidget(spacer)
+
         self.mode = QComboBox()
         self.mode.addItems(
             [
-                "预览模式（只读）",
-                "删除模式：程序回收站（可撤销）",
-                "删除模式：Windows回收站",
+                "🛡️ 预览模式（只读安全）",
+                "🗑️ 删除模式：程序回收站（可撤销）",
+                "⚠️ 删除模式：Windows 系统回收站",
             ]
         )
+        self.mode.currentIndexChanged.connect(self.on_mode_changed)
         tb.addWidget(self.mode)
 
+        self.btn_exec_delete = QPushButton("执行清理 (0)")
+        self.btn_exec_delete.setObjectName("dangerBtn")
+        self.btn_exec_delete.clicked.connect(self.delete_checked)
+        tb.addWidget(self.btn_exec_delete)
+
+    def _build_body(self):
         central = QWidget()
         self.setCentralWidget(central)
         v = QVBoxLayout(central)
-        v.setContentsMargins(8, 8, 8, 8)
-        head = QLabel("音乐库审计助手")
-        head.setObjectName("head")
-        v.addWidget(head)
+        v.setContentsMargins(10, 10, 10, 8)
+        v.setSpacing(8)
 
-        sp = QSplitter()
+        # 顶部状态提示条
+        self.mode_banner = QLabel(
+            "当前处于【预览模式】：所有操作均为只读审计，不会改动磁盘文件。"
+        )
+        self.mode_banner.setStyleSheet(
+            "background:#E6F4EA; border:1px solid #CEEAD6; color:#137333; padding:6px 10px; font-weight:500;"
+        )
+        v.addWidget(self.mode_banner)
+
+        sp = QSplitter(Qt.Orientation.Horizontal)
+
+        # 左侧分类导航树
         self.cats = QTreeWidget()
-        self.cats.setHeaderLabel("分类 (N6)")
-        self.cats.setMaximumWidth(200)
+        self.cats.setHeaderLabel("审计分类导航")
+        self.cats.setMinimumWidth(190)
+        self.cats.setMaximumWidth(230)
         self.cats.currentItemChanged.connect(lambda *_: self.rebuild_view())
+
+        # 中间结果列表
         self.table = QTreeWidget()
-        self.table.setHeaderLabels(["文件", "格式", "大小", "码率", "时长", "匹配原因"])
-        for i, w_ in enumerate([300, 50, 80, 70, 70, 320]):
+        self.table.setHeaderLabels(
+            ["文件 / 分组", "格式", "大小", "码率", "时长", "匹配原因"]
+        )
+        for i, w_ in enumerate([310, 56, 80, 76, 66, 320]):
             self.table.setColumnWidth(i, w_)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_context_menu)
         self.table.itemChanged.connect(self.on_check)
         self.table.currentItemChanged.connect(self.on_detail)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.itemDoubleClicked.connect(self.on_double_click)
+
+        # 右侧详情检视面板
+        right_panel = QFrame()
+        right_panel.setStyleSheet(
+            "QFrame { background:#FFFFFF; border:1px solid #DADCE0; }"
+        )
+        dv = QVBoxLayout(right_panel)
+        dv.setContentsMargins(10, 10, 10, 10)
+        dv.setSpacing(8)
+
+        lbl_det = QLabel("文件详情与判定依据")
+        lbl_det.setStyleSheet(
+            "font-weight:700; font-size:14px; border:none; color:#202124;"
+        )
+        dv.addWidget(lbl_det)
+
         self.detail = QTextBrowser()
+        self.detail.setStyleSheet("border:none; background:#F8F9FA; padding:8px;")
+        self.detail.setHtml(
+            "<span style='color:#5F6368;'>点击左侧列表中的任意音频查看完整元数据与判定理由。</span>"
+        )
+        dv.addWidget(self.detail, 1)
+
         btns = QHBoxLayout()
-        self.b_play = QPushButton("▶ 播放")
+        self.b_play = QPushButton("▶ 试听播放")
         self.b_play.clicked.connect(self.play)
-        self.b_loc = QPushButton("打开位置")
+        self.b_loc = QPushButton("📂 打开所在位置")
+        self.b_loc.setObjectName("secondaryBtn")
         self.b_loc.clicked.connect(self.locate)
         btns.addWidget(self.b_play)
         btns.addWidget(self.b_loc)
-        dv = QVBoxLayout()
-        dv.addWidget(self.detail)
         dv.addLayout(btns)
-        dw = QWidget()
-        dw.setLayout(dv)
+
         sp.addWidget(self.cats)
         sp.addWidget(self.table)
-        sp.addWidget(dw)
-        sp.setSizes([200, 640, 340])
+        sp.addWidget(right_panel)
+        sp.setSizes([200, 720, 340])
         v.addWidget(sp, 1)
 
         self.bar = QProgressBar()
         self.bar.hide()
         v.addWidget(self.bar)
+
+    def _build_statusbar(self):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("请先选择音乐目录。建议操作前备份整个音乐文件夹。")
-        self.refresh_cats()
+        self.lbl_checked_stat = QLabel("已勾选 0 个文件 (0.0 MB)")
+        self.lbl_checked_stat.setStyleSheet(
+            "font-weight:700; color:#1A73E8; padding:0 10px;"
+        )
+        self.status.addPermanentWidget(self.lbl_checked_stat)
+        self.status.showMessage(f"就绪 | 数据存储目录：{DATA_DIR}")
 
-    # ── 目录 / 扫描 ──
+    def _bind_shortcuts(self):
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search_box.setFocus)
+
+    def on_mode_changed(self, idx: int):
+        if idx == 0:
+            self.mode.setObjectName("safeMode")
+            self.mode_banner.setText(
+                "🛡️ 当前处于【预览模式】：只读审计，安全无副作用；如需清理请切换至右侧删除模式。"
+            )
+            self.mode_banner.setStyleSheet(
+                "background:#E6F4EA; border:1px solid #CEEAD6; color:#137333; padding:6px 10px; font-weight:500;"
+            )
+            self.btn_exec_delete.setEnabled(False)
+        else:
+            self.mode.setObjectName("dangerMode")
+            target = (
+                "程序内置回收站（支持一键撤销）" if idx == 1 else "Windows 系统回收站"
+            )
+            self.mode_banner.setText(
+                f"⚠️ 当前处于【删除模式】→ 目标：{target}。点击右上角「执行清理」并输入 DELETE 后生效。"
+            )
+            self.mode_banner.setStyleSheet(
+                "background:#FCE8E6; border:1px solid #F6AEA9; color:#C5221F; padding:6px 10px; font-weight:600;"
+            )
+            self.btn_exec_delete.setEnabled(True)
+        self.mode.style().unpolish(self.mode)
+        self.mode.style().polish(self.mode)
+
+    # ── 目录与扫描控制 ──
     def pick_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择音乐根目录")
+        d = QFileDialog.getExistingDirectory(self, "选择本地音乐根目录")
         if d and d not in self.roots:
             self.roots.append(d)
         if self.roots:
@@ -715,44 +1148,46 @@ class MainWindow(QMainWindow):
         self._start(scan=True)
 
     def reanalyze(self):
-        if not self.roots:
-            return
         self._start(scan=False)
 
-    def _start(self, scan):
+    def _start(self, scan: bool):
         self.bar.show()
         self.bar.setRange(0, 0)
         self.worker = ScanWorker(self.roots, deep_fp=False, scan=scan)
         if scan:
             self.worker.progress.connect(
-                lambda i, n, name: self.status.showMessage(f"扫描中 {i}/{n}  {name}")
+                lambda i, n, name: self.status.showMessage(
+                    f"正在扫描 ({i}/{n})：{name}"
+                )
             )
         self.worker.done.connect(self.on_scan_done)
         self.worker.start()
 
-    def on_scan_done(self, stats):
+    def on_scan_done(self, stats: dict):
         self.bar.hide()
-        self.bar.setRange(0, 1)
-        self.bar.setValue(1)
         self.refresh_cats()
         self.rebuild_view()
+        self.status.showMessage(
+            f"审计完成：共 {stats['total']} 个文件，可安全清理 {stats['auto']} 个。"
+        )
         ReportDialog(stats, self).exec()
 
-    def quick_stats(self):
+    def quick_stats(self) -> dict:
         conn = db()
         s = analyze(conn)
         conn.close()
         return s
 
-    # ── 分类树 / 结果表 ──
+    # ── 分类导航与结果渲染 ──
     def refresh_cats(self):
         conn = db()
         counts = dict(
             conn.execute(
                 "SELECT status, COUNT(*) FROM files WHERE status!='trashed' GROUP BY status"
-            )
+            ).fetchall()
         )
         conn.close()
+        self.cats.blockSignals(True)
         self.cats.clear()
         m = {
             "auto": "auto_delete",
@@ -761,17 +1196,46 @@ class MainWindow(QMainWindow):
             "manual": "manual_review",
         }
         total = sum(counts.values())
-        top = QTreeWidgetItem(["全部待处理 (%d)" % (total - counts.get("keep", 0))])
-        top.setData(0, Qt.ItemDataRole.UserRole, "all")
+        pending = total - counts.get("keep", 0)
+        top = QTreeWidgetItem([f"全部待处理 ({pending})"])
+        top.setData(0, ROLE_PATH, "all")
         self.cats.addTopLevelItem(top)
         for key, st in m.items():
             it = QTreeWidgetItem([f"{CAT_NAME[key]} ({counts.get(st, 0)})"])
-            it.setData(0, Qt.ItemDataRole.UserRole, key)
+            it.setData(0, ROLE_PATH, key)
             self.cats.addTopLevelItem(it)
         kp = QTreeWidgetItem([f"已保留 ({counts.get('keep', 0)})"])
-        kp.setData(0, Qt.ItemDataRole.UserRole, "keep")
+        kp.setData(0, ROLE_PATH, "keep")
         self.cats.addTopLevelItem(kp)
         self.cats.setCurrentItem(top)
+        self.cats.blockSignals(False)
+
+    def _style_leaf_row(self, item: QTreeWidgetItem):
+        checked = item.checkState(0) == Qt.CheckState.Checked
+        bg = (
+            QBrush(QColor("#E8F0FE")) if checked else QBrush(Qt.GlobalColor.transparent)
+        )
+        font = QFont("Segoe UI", 10)
+        font.setBold(checked)
+        for col in range(6):
+            item.setBackground(col, bg)
+            item.setFont(col, font)
+
+    def _sync_group_state(self, group: QTreeWidgetItem):
+        total = group.childCount()
+        if total == 0:
+            return
+        checked_cnt = sum(
+            1
+            for i in range(total)
+            if group.child(i).checkState(0) == Qt.CheckState.Checked
+        )
+        if checked_cnt == 0:
+            group.setCheckState(0, Qt.CheckState.Unchecked)
+        elif checked_cnt == total:
+            group.setCheckState(0, Qt.CheckState.Checked)
+        else:
+            group.setCheckState(0, Qt.CheckState.PartiallyChecked)
 
     def rebuild_view(self):
         self.table.blockSignals(True)
@@ -779,91 +1243,121 @@ class MainWindow(QMainWindow):
         cat = "all"
         cur = self.cats.currentItem()
         if cur:
-            cat = cur.data(0, Qt.ItemDataRole.UserRole)
+            cat = cur.data(0, ROLE_PATH)
+        kw = self.search_box.text().strip().lower()
+
         conn = db()
-        cols = "path,dir,basename,ext,duration,bitrate,size,status,match_reason".split(
+        cols = "path,dir,stem,basename,ext,artist,title,duration,bitrate,size,status,match_reason".split(
             ","
+        )
+        where_clause = (
+            "status='keep'" if cat == "keep" else "status!='trashed' AND status!='keep'"
         )
         rows = [
             dict(zip(cols, r))
             for r in conn.execute(
-                "SELECT path,dir,basename,ext,duration,bitrate,size,status,match_reason"
-                " FROM files WHERE status!='trashed' AND status!='keep'"
+                f"SELECT {','.join(cols)} FROM files WHERE {where_clause}"
             ).fetchall()
         ]
-        conn.close()
 
-        def leaf(f, checked):
+        def match_kw(f: dict) -> bool:
+            if not kw:
+                return True
+            hay = f"{f['basename']} {f['artist']} {f['title']} {f['match_reason']}".lower()
+            return kw in hay
+
+        def leaf(f: dict, checked: bool) -> QTreeWidgetItem:
             it = QTreeWidgetItem(
                 [
                     f["basename"],
                     f["ext"][1:].upper(),
-                    f"{f['size'] / 1024**2:.1f}MB" if f["size"] else "-",
-                    f"{f['bitrate'] // 1000}kbps" if f["bitrate"] else "-",
+                    fmt_bytes(f["size"]) if f["size"] else "-",
+                    f"{f['bitrate'] // 1000} kbps" if f["bitrate"] else "-",
                     f"{int(f['duration'] // 60)}:{int(f['duration'] % 60):02d}"
                     if f["duration"]
                     else "-",
-                    f["match_reason"],
+                    f["match_reason"] or "正常保留文件",
                 ]
             )
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(
                 0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
             )
-            it.setData(0, Qt.ItemDataRole.UserRole, f["path"])
-            it.setData(0, Qt.ItemDataRole.UserRole + 1, f["size"])
-            it.setForeground(5, QColor("#b3261e") if checked else QColor("#5f6368"))
+            it.setData(0, ROLE_PATH, f["path"])
+            it.setData(0, ROLE_SIZE, f["size"] or 0)
+            it.setData(0, ROLE_IS_GROUP, False)
+            it.setForeground(
+                5, QColor("#C5221F") if f["status"] != "keep" else QColor("#137333")
+            )
+            self._style_leaf_row(it)
             return it
 
-        def add_group(parent_name, files, checked_flags):
+        def add_group(parent_name: str, files: list[dict], checked_flags: list[bool]):
+            filtered = [(f, ck) for f, ck in zip(files, checked_flags) if match_kw(f)]
+            if not filtered:
+                return
             g = QTreeWidgetItem([parent_name])
-            g.setFlags(g.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            g.setCheckState(
-                0,
-                Qt.CheckState.Checked
-                if all(checked_flags)
-                else Qt.CheckState.Unchecked,
+            g.setFlags(
+                g.flags()
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsAutoTristate
             )
-            g.setForeground(0, QColor("#1a73e8"))
-            for f, ck in zip(files, checked_flags):
+            g.setData(0, ROLE_IS_GROUP, True)
+            g_font = QFont("Segoe UI", 10)
+            g_font.setBold(True)
+            g.setFont(0, g_font)
+            g.setForeground(0, QColor("#1A73E8"))
+            for f, ck in filtered:
                 g.addChild(leaf(f, ck))
+            self._sync_group_state(g)
             self.table.addTopLevelItem(g)
+
+        if cat == "keep":
+            keep_list = [f for f in rows if match_kw(f)]
+            if keep_list:
+                add_group(
+                    f"已保留曲目 ({len(keep_list)})",
+                    keep_list,
+                    [False] * len(keep_list),
+                )
 
         if cat in ("all", "auto"):
             gs = {}
             for f in rows:
                 if f["status"] == "auto_delete":
-                    gs.setdefault(
-                        (f["dir"], os.path.splitext(f["basename"])[0]), []
-                    ).append(f)
-            for (d, stem), grp in gs.items():
-                conn2 = db()
-                sib = [
-                    dict(zip(cols, r))
-                    for r in conn2.execute(
-                        "SELECT path,dir,basename,ext,duration,bitrate,size,status,"
-                        "match_reason FROM files WHERE dir=? AND stem=? AND status!='trashed'",
-                        (d, stem),
-                    ).fetchall()
-                ]
-                conn2.close()
-                add_group(
-                    f"{stem}  —  删除有损，保留无损",
-                    sib,
-                    [f["status"] == "auto_delete" for f in sib],
-                )
+                    gs.setdefault((f["dir"], f["stem"]), []).append(f)
+            if gs:
+                # 一次性查询所有涉及的同目录同主干兄弟文件，避免循环内频繁开关连接
+                all_sibs = {}
+                for r in conn.execute(
+                    f"SELECT {','.join(cols)} FROM files WHERE status!='trashed'"
+                ).fetchall():
+                    d_row = dict(zip(cols, r))
+                    key = (d_row["dir"], d_row["stem"])
+                    if key in gs:
+                        all_sibs.setdefault(key, []).append(d_row)
+                for (d, stem), sib in all_sibs.items():
+                    sib.sort(key=rank, reverse=True)
+                    add_group(
+                        f"{stem}  —  策略A：保留无损，预选有损",
+                        sib,
+                        [f["status"] == "auto_delete" for f in sib],
+                    )
+
         if cat in ("all", "residue"):
             res = [f for f in rows if f["status"] == "residue"]
             if res:
                 add_group(f"下载残留 ({len(res)})", res, [False] * len(res))
+
         if cat in ("all", "rule"):
             by_rule = {}
             for f in rows:
                 if f["status"] == "rule_suspect":
                     m = re.match(r"规则\[(.+?)\]", f["match_reason"] or "")
-                    by_rule.setdefault(m.group(1) if m else "未知", []).append(f)
+                    by_rule.setdefault(m.group(1) if m else "其他", []).append(f)
             for name, fs in by_rule.items():
                 add_group(f"规则[{name}] ({len(fs)})", fs, [False] * len(fs))
+
         if cat in ("all", "manual"):
             by_r = {}
             for f in rows:
@@ -871,88 +1365,179 @@ class MainWindow(QMainWindow):
                     by_r.setdefault(f["match_reason"], []).append(f)
             for reason, fs in by_r.items():
                 add_group(reason, fs, [False] * len(fs))
+
+        conn.close()
         self.table.expandAll()
         self.table.blockSignals(False)
+        self.update_checked_summary()
 
-    def on_check(self, item, col):
+    def on_check(self, item: QTreeWidgetItem, col: int):
         if col != 0:
             return
         self.table.blockSignals(True)
-        st = item.checkState(0)
-        for i in range(item.childCount()):
-            item.child(i).setCheckState(0, st)
+        is_group = bool(item.data(0, ROLE_IS_GROUP))
+        if is_group:
+            st = item.checkState(0)
+            if st != Qt.CheckState.PartiallyChecked:
+                for i in range(item.childCount()):
+                    child = item.child(i)
+                    child.setCheckState(0, st)
+                    self._style_leaf_row(child)
+        else:
+            self._style_leaf_row(item)
+            parent = item.parent()
+            if parent:
+                self._sync_group_state(parent)
         self.table.blockSignals(False)
+        self.update_checked_summary()
 
-    def on_detail(self, cur, _):
-        if cur is None or cur.childCount():
-            self.detail.clear()
+    def update_checked_summary(self):
+        items = self.collect_checked()
+        total_size = sum(sz for _, sz in items)
+        self.lbl_checked_stat.setText(
+            f"已勾选 {len(items)} 个文件 ({fmt_bytes(total_size)})"
+        )
+        self.btn_exec_delete.setText(f"执行清理 ({len(items)})")
+
+    def on_detail(self, cur: QTreeWidgetItem | None, _):
+        if cur is None or cur.data(0, ROLE_IS_GROUP):
+            self.cur_path = None
+            self.detail.setHtml(
+                "<span style='color:#5F6368;'>当前选中为分组标题，请展开并选择具体音频文件查看详情。</span>"
+            )
             return
-        p = cur.data(0, Qt.ItemDataRole.UserRole)
+        p = cur.data(0, ROLE_PATH)
         conn = db()
         r = conn.execute(
-            "SELECT path,title,artist,album,duration,bitrate,size,"
-            "match_reason FROM files WHERE path=?",
+            "SELECT path,title,artist,album,duration,bitrate,size,match_reason "
+            "FROM files WHERE path=?",
             (p,),
         ).fetchone()
         conn.close()
         if r:
-            self.detail.setHtml(
-                f"<b>{r[1]}</b><br>{r[2]} · {r[3] or '未知专辑'}<hr>"
-                f"<span style='color:#5f6368'>{r[0]}</span><hr>"
-                f"时长 {int(r[3] // 60)}:{int(r[3] % 60):02d} ｜ "
-                f"{(r[4] or 0) // 1000} kbps ｜ {r[5] / 1024**2:.1f} MB<br>"
-                f"<b style='color:#b3261e'>{r[6]}</b>"
+            path, title, artist, album, dur, bitrate, size, reason = r
+            self.cur_path = path
+            dur_str = f"{int(dur // 60)}:{int(dur % 60):02d}" if dur else "未知"
+            br_str = f"{bitrate // 1000} kbps" if bitrate else "未知"
+            reason_html = (
+                f"<div style='background:#FCE8E6;border-left:3px solid #D93025;padding:6px 8px;color:#B31412;margin-top:8px;'><b>判定依据：</b>{reason}</div>"
+                if reason
+                else "<div style='background:#E6F4EA;border-left:3px solid #188038;padding:6px 8px;color:#137333;margin-top:8px;'><b>状态：</b>正常保留曲目</div>"
             )
-            self.cur_path = r[0]
+            self.detail.setHtml(
+                f"<div style='font-size:15px;font-weight:700;color:#202124;'>{title}</div>"
+                f"<div style='color:#5F6368;margin-top:2px;'>{artist or '未知歌手'} · {album or '未知专辑'}</div>"
+                f"<hr style='border:none;border-top:1px solid #DADCE0;margin:8px 0;'>"
+                f"<div style='line-height:1.7;'>"
+                f"<b>音频时长：</b>{dur_str}<br>"
+                f"<b>音频码率：</b>{br_str}<br>"
+                f"<b>文件体积：</b>{fmt_bytes(size or 0)}<br>"
+                f"<b>完整路径：</b><span style='color:#5F6368;word-break:break-all;'>{path}</span>"
+                f"</div>"
+                f"{reason_html}"
+            )
+
+    def on_double_click(self, item: QTreeWidgetItem, _col: int):
+        if not item.data(0, ROLE_IS_GROUP):
+            self.cur_path = item.data(0, ROLE_PATH)
+            self.play()
+
+    def show_context_menu(self, pos):
+        item = self.table.itemAt(pos)
+        if not item:
+            return
+        menu = QMenu(self)
+        if item.data(0, ROLE_IS_GROUP):
+            a_all = menu.addAction("✅ 勾选本组全部")
+            a_none = menu.addAction("⬜ 取消勾选本组")
+            act = menu.exec(self.table.viewport().mapToGlobal(pos))
+            if act == a_all:
+                item.setCheckState(0, Qt.CheckState.Checked)
+            elif act == a_none:
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+        else:
+            self.cur_path = item.data(0, ROLE_PATH)
+            a_play = menu.addAction("▶ 调用默认播放器试听")
+            a_loc = menu.addAction("📂 在资源管理器中定位")
+            menu.addSeparator()
+            a_toggle = menu.addAction("切换勾选状态")
+            act = menu.exec(self.table.viewport().mapToGlobal(pos))
+            if act == a_play:
+                self.play()
+            elif act == a_loc:
+                self.locate()
+            elif act == a_toggle:
+                new_st = (
+                    Qt.CheckState.Unchecked
+                    if item.checkState(0) == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+                item.setCheckState(0, new_st)
 
     def play(self):
-        if getattr(self, "cur_path", None) and os.path.exists(self.cur_path):
+        if self.cur_path and os.path.exists(self.cur_path):
             os.startfile(self.cur_path)
 
     def locate(self):
-        if getattr(self, "cur_path", None) and os.path.exists(self.cur_path):
+        if self.cur_path and os.path.exists(self.cur_path):
             subprocess.run(["explorer", "/select,", self.cur_path])
 
-    # ── 删除 / 撤销 ──
-    def collect_checked(self):
+    # ── 删除与撤销交互 ──
+    def collect_checked(self) -> list[tuple[str, int]]:
         items = []
         for i in range(self.table.topLevelItemCount()):
             g = self.table.topLevelItem(i)
             for j in range(g.childCount()):
                 c = g.child(j)
                 if c.checkState(0) == Qt.CheckState.Checked:
-                    items.append(
-                        (
-                            c.data(0, Qt.ItemDataRole.UserRole),
-                            c.data(0, Qt.ItemDataRole.UserRole + 1) or 0,
-                        )
-                    )
+                    items.append((c.data(0, ROLE_PATH), c.data(0, ROLE_SIZE) or 0))
         return items
 
     def delete_checked(self):
         if self.mode.currentIndex() == 0:
-            return QMessageBox.information(
-                self, "只读", "当前为预览模式。请切换为删除模式后再执行。"
+            QMessageBox.information(
+                self,
+                "当前为只读预览模式",
+                "为防止误删，请先在右上角下拉框切换为「删除模式：程序回收站（可撤销）」。",
             )
+            return
         items = self.collect_checked()
         if not items:
-            return QMessageBox.information(self, "提示", "未勾选任何文件。")
-        if ConfirmDialog(items, self).exec() != QDialog.DialogCode.Accepted:
+            QMessageBox.information(self, "未选择文件", "请先勾选需要清理的音频文件。")
             return
-        mode = "bin" if self.mode.currentIndex() == 1 else "send2trash"
-        batch, n = do_delete(items, mode)
-        self.status.showMessage(
-            f"批次 #{batch}：已移入{n and '程序回收站' or 'Windows回收站'} {n} 个文件"
+
+        is_bin = self.mode.currentIndex() == 1
+        mode_label = (
+            "程序内置回收站（支持点击「撤销删除」整批恢复）"
+            if is_bin
+            else "Windows 系统回收站"
         )
+        if ConfirmDialog(items, mode_label, self).exec() != QDialog.DialogCode.Accepted:
+            return
+
+        mode_key = "bin" if is_bin else "send2trash"
+        batch, ok_cnt, errs = do_delete(items, mode_key)
+        target_name = "程序回收站" if is_bin else "Windows 系统回收站"
+        self.status.showMessage(
+            f"批次 #{batch} 执行完毕：成功移入{target_name} {ok_cnt} 个文件。"
+        )
+        if errs:
+            QMessageBox.warning(
+                self,
+                "部分文件跳过",
+                f"成功处理 {ok_cnt} 个，以下 {len(errs)} 个文件未能移动：\n\n"
+                + "\n".join(errs[:10]),
+            )
         self.refresh_cats()
         self.rebuild_view()
 
     def undo(self):
-        msg = undo_last()
+        ok, msg = undo_last()
         self.status.showMessage(msg)
-        self.refresh_cats()
-        self.rebuild_view()
-        QMessageBox.information(self, "撤销", msg)
+        if ok:
+            self.refresh_cats()
+            self.rebuild_view()
+        QMessageBox.information(self, "撤销操作反馈", msg)
 
     def edit_rules(self):
         if RulesDialog(self).exec():
@@ -962,8 +1547,15 @@ class MainWindow(QMainWindow):
         ReportDialog(self.quick_stats(), self).exec()
 
 
-# ───────────────────────── 入口 ─────────────────────────
-def upsert(conn, path, st, m, base, stem):
+# ───────────────────────── CLI 与程序入口 ─────────────────────────
+def upsert(
+    conn: sqlite3.Connection,
+    path: str,
+    st: os.stat_result,
+    m: dict,
+    base: str,
+    stem: str,
+):
     conn.execute(
         "INSERT INTO files(path,dir,basename,stem,ext,title,artist,"
         "album,duration,bitrate,size,mtime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -993,7 +1585,7 @@ def upsert(conn, path, st, m, base, stem):
     )
 
 
-def audit_cli(root):
+def audit_cli(root: str):
     conn = db()
     n = 0
     for dp, _, fns in os.walk(root):
@@ -1013,7 +1605,7 @@ def audit_cli(root):
                 upsert(conn, p, st, read_meta(p), base, stem)
                 n += 1
                 if n % 50 == 0:
-                    print(f"  已读取 {n} …")
+                    print(f"  已增量索引 {n} 个变更文件…")
             except OSError:
                 pass
     conn.commit()
@@ -1024,11 +1616,12 @@ def audit_cli(root):
 
 def main():
     init_db()
-    if len(sys.argv) >= 3 and sys.argv[1] == "--audit":  # P0 CLI 审计
+    if len(sys.argv) >= 3 and sys.argv[1] == "--audit":
         audit_cli(sys.argv[2])
         return
     app = QApplication(sys.argv)
-    app.setStyleSheet(QSS)
+    cb_icons = make_checkbox_icons(DATA_DIR)
+    app.setStyleSheet(build_qss(cb_icons))
     win = MainWindow()
     win.show()
     sys.exit(app.exec())
